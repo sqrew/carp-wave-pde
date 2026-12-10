@@ -1,0 +1,139 @@
+;; =============================================================================
+;; carp-wave-pde / test/wave_pde_test.carp
+;; `--log-memory` Verification Suite for `carp-wave-pde`:
+;;   1. Symplectic Velocity-Verlet & Symplectic-Euler Hamiltonian Wave Energy
+;;      Conservation in an Undamped 3D Cavity (with Curved Sphere & Klein-Gordon/Duffing!)
+;;   2. Zero Wave Leakage (`0.0` exact!) through a Cut-Cell Impermeable SDF Wall
+;;   3. Coupled Fast-Carrier `Phi ->` Slow-Excitable `Psi` Wave Ignition & Propagation
+;;   4. Live Radeon RX 580 `WGPU.carp` Compute Pipeline Compilation of `WavePdeWGSL`
+;;      (`B=4` & `B=8` 19-point cut-cell wave solvers + 2x-downsampled envelope atlas packers)
+;; =============================================================================
+
+(load "Test.carp")
+(load "WGPU.carp")
+(use Test)
+(load "../carp-wave-pde.carp")
+
+(defn assert-wave-wgsl [ctx state wgsl label]
+  (match (WGPU.create-pipeline ctx wgsl "cs_main")
+    (Result.Error e)
+      (do
+        (IO.println &(String.concat &[@"WGSL error [" (String.copy label) @"]: " e]))
+        (Test.assert-true state false label))
+    (Result.Success pipe)
+      (do
+        (WGPU.free-pipeline pipe)
+        (Test.assert-true state true label))))
+
+(defn main []
+  (let [state (Test.State.init 0 0)]
+    (do
+      ;; -----------------------------------------------------------------------
+      ;; 1. Symplectic Wave Energy Conservation in an Undamped 3D Cavity
+      ;;    (including Curved SDF Sphere Reflector + Klein-Gordon / Cubic Duffing!)
+      ;; -----------------------------------------------------------------------
+      (let [cavity (WavePde.new 16 1.0 1)
+            params (WavePdeParams.klein-gordon-duffing 0.45 0.08 0.25)]
+        (do
+          (WavePde.add-sphere-obstacle! &cavity 10.5 8.0 8.0 2.4)
+          (WavePde.seed-gaussian-phi! &cavity 5.5 8.0 8.0 1.8 1.4)
+          (let [e0 (WavePde.hamiltonian-energy-phi &cavity &params)]
+            (do
+              ;; Run 160 Velocity-Verlet substeps (`dt = 0.08`) as waves bounce off cavity walls & curved sphere!
+              (WavePde.step! &cavity &params WAVE_INTEGRATOR_VELOCITY_VERLET 0.08 160)
+              (let [e1      (WavePde.hamiltonian-energy-phi &cavity &params)
+                    rel-err (/ (Double.abs (- e1 e0)) e0)
+                    far-phi (WavePde.max-abs-phi-in-x-range &cavity 12 16)]
+                (do
+                  (set! state (Test.assert-true &state (> e0 0.5)
+                                "Undamped 3D wave cavity starts with positive Hamiltonian energy"))
+                  (set! state (Test.assert-true &state (> far-phi 0.01)
+                                "3D wave packet diffracts around curved SDF sphere to far side of cavity"))
+                  (set! state (Test.assert-true &state (< rel-err 0.002)
+                                "Symplectic Velocity-Verlet conserves 19-point cut-cell Klein-Gordon/Duffing energy (< 0.2%)"))))))
+
+          ;; Also verify Symplectic Euler remains bounded without blowup over 120 substeps
+          (let [cav2  (WavePde.new 12 1.0 0)
+                acou  (WavePdeParams.undamped-acoustics 0.40)]
+            (do
+              (WavePde.seed-gaussian-phi! &cav2 6.0 6.0 6.0 1.6 1.2)
+              (let [ea0 (WavePde.hamiltonian-energy-phi &cav2 &acou)]
+                (do
+                  (WavePde.step! &cav2 &acou WAVE_INTEGRATOR_SYMPLECTIC_EULER 0.08 120)
+                  (let [ea1     (WavePde.hamiltonian-energy-phi &cav2 &acou)
+                        rel-eul (/ (Double.abs (- ea1 ea0)) ea0)]
+                    (set! state (Test.assert-true &state (< rel-eul 0.01)
+                                  "Symplectic Euler conserves periodic 3D 19-point acoustic cavity energy (< 1%)")))))))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 2. Zero Wave Leakage (`0.0` exact!) through a Cut-Cell Impermeable SDF Wall
+      ;; -----------------------------------------------------------------------
+      (let [chamber (WavePde.new 16 1.0 1)
+            acou    (WavePdeParams.undamped-acoustics 0.48)]
+        (do
+          ;; Solid SDF wall slab across X in [7.0 .. 9.0] (cells x=7 and x=8 completely solid)
+          (WavePde.add-slab-wall! &chamber 0 7.0 9.0)
+          ;; Launch an intense acoustic pulse at x = 4.5 directly toward the wall!
+          (WavePde.seed-gaussian-phi! &chamber 4.5 8.0 8.0 1.3 2.5)
+          ;; Zero any tiny Gaussian tail on x >= 7 before stepping so right chamber starts strictly at 0.0
+          (for [z 0 16]
+            (for [y 0 16]
+              (for [x 7 16]
+                (Array.aset! (WavePdeGrid.phi &chamber) (WavePde.idx &chamber x y z) 0.0))))
+
+          (WavePde.step! &chamber &acou WAVE_INTEGRATOR_VELOCITY_VERLET 0.12 80)
+
+          (let [left-peak  (WavePde.max-abs-phi-in-x-range &chamber 0 7)
+                wall-leak  (WavePde.max-abs-phi-in-x-range &chamber 7 9)
+                right-leak (WavePde.max-abs-phi-in-x-range &chamber 9 16)]
+            (do
+              (set! state (Test.assert-true &state (> left-peak 0.1)
+                            "Left chamber retains reflected 3D wave field"))
+              (set! state (Test.assert-true &state (= 0.0 wall-leak)
+                            "Zero wave amplitude inside solid cut-cell SDF wall (0.0)"))
+              (set! state (Test.assert-true &state (= 0.0 right-leak)
+                            "19-point cut-cell Laplacian blocks 100% of wave leakage across SDF wall (exact 0.0!)"))))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 3. Coupled Fast-Carrier `Phi ->` Slow-Excitable `Psi` Wave Ignition & Propagation
+      ;; -----------------------------------------------------------------------
+      (let [medium (WavePde.new 16 1.0 1)
+            exc    (WavePdeParams.excitable-coupled 0.50 0.22 0.85)]
+        (do
+          ;; Psi starts completely quiescent (`0.0` everywhere); seed a localized fast-carrier Phi burst at x=4!
+          (WavePde.seed-gaussian-phi! &medium 4.5 8.0 8.0 1.5 1.8)
+          (set! state (Test.assert-true &state (= 0.0 (WavePde.max-abs-psi-in-x-range &medium 0 16))
+                        "Slow excitable Psi field starts completely quiescent (0.0)"))
+
+          (WavePde.step! &medium &exc WAVE_INTEGRATOR_SYMPLECTIC_EULER 0.15 90)
+
+          (let [psi-src  (WavePde.max-abs-psi-in-x-range &medium 3 6)
+                psi-prop (WavePde.max-abs-psi-in-x-range &medium 7 13)]
+            (do
+              (set! state (Test.assert-true &state (> psi-src 0.05)
+                            "Fast-carrier Phi envelope ignites slow excitable Psi field"))
+              (set! state (Test.assert-true &state (> psi-prop 0.02)
+                            "Excited slow Psi wave propagates outward across 3D excitable medium"))))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 4. Live Radeon RX 580 WGPU Compute Pipeline Compilation Check!
+      ;; -----------------------------------------------------------------------
+      (let [ws4  (WavePdeWGSL.wave-step-wgsl 4 4096)
+            ws8  (WavePdeWGSL.wave-step-wgsl 8 16384)
+            pk4  (WavePdeWGSL.pack-wave-envelope-atlas-wgsl 4 4096)
+            pk8  (WavePdeWGSL.pack-wave-envelope-atlas-wgsl 8 16384)]
+        (match (WGPU.create-context)
+          (Result.Error e)
+            (do
+              (IO.println &(String.concat &[@"WGPU context error: " e]))
+              (set! state (Test.assert-true &state false "WGPU context creation must succeed on RX 580")))
+          (Result.Success ctx)
+            (do
+              (set! state (assert-wave-wgsl ctx &state &ws4 "WavePdeWGSL.wave-step-wgsl (B=4, 6^3 apron) compiles on RX 580"))
+              (set! state (assert-wave-wgsl ctx &state &ws8 "WavePdeWGSL.wave-step-wgsl (B=8, 10^3 apron) compiles on RX 580"))
+              (set! state (assert-wave-wgsl ctx &state &pk4 "WavePdeWGSL.pack-wave-envelope-atlas-wgsl (B=4 -> 4^3) compiles on RX 580"))
+              (set! state (assert-wave-wgsl ctx &state &pk8 "WavePdeWGSL.pack-wave-envelope-atlas-wgsl (B=8 -> 6^3) compiles on RX 580"))
+              (WGPU.free-context ctx))))
+
+      (Test.print-test-results &state)
+      (if (> @(Test.State.failed &state) 0) 1 0))))

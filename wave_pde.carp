@@ -1,0 +1,254 @@
+;; =============================================================================
+;; carp-wave-pde / wave_pde.carp
+;; 3D Wave, Acoustics, Klein-Gordon, Nonlinear Duffing & Coupled Excitable-Media
+;; (`Phi -> Psi`) Cut-Cell 19-Point O(k^4) Isotropic PDE Solver (CPU Reference)
+;; =============================================================================
+
+(load "../carp-blas/carp-blas.carp")
+(relative-include "wave_pde_bits.h")
+
+(deftemplate cwpde-bake-cutcells (Fn [Int Double Int (Ptr Double) (Ptr Double) (Ptr Double)] ())
+  "void $NAME(int n, double h, int wm, double* sdf, double* a, double* ap)"
+  "$DECL { cwpde_bake_cutcells_c(n, h, wm, sdf, a, ap); }")
+
+(deftemplate cwpde-step (Fn [Int Double Int Int Double (Ptr Double)
+                             (Ptr Double) (Ptr Double) (Ptr Double)
+                             (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Double)
+                             (Ptr Double) (Ptr Double) (Ptr Double)] ())
+  "void $NAME(int n, double h, int wm, int integ, double dt, double* cfg,
+              double* sdf, double* a, double* ap,
+              double* phi, double* phiv, double* psi, double* psiv,
+              double* src, double* ap_sc, double* aq_sc)"
+  "$DECL { cwpde_step_c(n, h, wm, integ, dt, cfg, sdf, a, ap, phi, phiv, psi, psiv, src, ap_sc, aq_sc); }")
+
+(deftemplate cwpde-energy-phi (Fn [Int Double Int (Ptr Double)
+                                   (Ptr Double) (Ptr Double) (Ptr Double)
+                                   (Ptr Double) (Ptr Double) (Ptr Double)] Double)
+  "double $NAME(int n, double h, int wm, double* cfg,
+                double* sdf, double* a, double* ap,
+                double* phi, double* phiv, double* psi)"
+  "$DECL { return cwpde_hamiltonian_energy_phi_c(n, h, wm, cfg, sdf, a, ap, phi, phiv, psi); }")
+
+;; Integrator constants
+(def WAVE_INTEGRATOR_SYMPLECTIC_EULER 0)
+(def WAVE_INTEGRATOR_VELOCITY_VERLET  1)
+
+(deftype WavePdeParams [
+  c2-phi       Double ;; Fast-carrier Phi wave speed squared (`c_phi^2`, e.g. 0.48)
+  m2-phi       Double ;; Klein-Gordon mass squared (`m^2`, 0.0 for pure acoustics)
+  duffing-phi  Double ;; Cubic Duffing restoring coefficient (`lambda * phi^3`)
+  damp-phi     Double ;; Linear velocity damping (`0.0` for lossless Hamiltonian cavity)
+  c2-psi       Double ;; Slow-excitable Psi wave speed squared (`c_psi^2`, e.g. 0.14)
+  bistable-psi Double ;; Excitable linear growth / bistable term (`+a * psi`)
+  duffing-psi  Double ;; Cubic saturation term (`-lambda_psi * psi^3`)
+  damp-psi     Double ;; Slow envelope damping
+  couple-gain  Double ;; Fast-carrier `Phi -> Psi` envelope drive gain
+  env-thresh   Double ;; Envelope activation threshold (`phi^2 + 0.35 * phi_v^2 > env_thresh`)
+  spark-gain   Double ;; High-curvature spark stun / burst coupling gain
+  spark-thresh Double ;; Spark threshold
+])
+
+(defmodule WavePdeParams
+  ;; Pure lossless 3D linear acoustic cavity (`damp = 0, m2 = 0, duffing = 0`)
+  (defn undamped-acoustics [c2]
+    (WavePdeParams.init c2 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+
+  ;; Lossless 3D nonlinear Klein-Gordon / Duffing cavity (`damp = 0`)
+  (defn klein-gordon-duffing [c2 m2 duffing]
+    (WavePdeParams.init c2 m2 duffing 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+
+  ;; Coupled fast-carrier `Phi` -> slow excitable `Psi` bio-electric medium
+  (defn excitable-coupled [c2-phi c2-psi couple-gain]
+    (WavePdeParams.init c2-phi 0.04 0.35 0.035 c2-psi 0.18 0.55 0.065 couple-gain 0.04 0.65 0.85))
+
+  (defn to-array [p]
+    [@(WavePdeParams.c2-phi p)
+     @(WavePdeParams.m2-phi p)
+     @(WavePdeParams.duffing-phi p)
+     @(WavePdeParams.damp-phi p)
+     @(WavePdeParams.c2-psi p)
+     @(WavePdeParams.bistable-psi p)
+     @(WavePdeParams.duffing-psi p)
+     @(WavePdeParams.damp-psi p)
+     @(WavePdeParams.couple-gain p)
+     @(WavePdeParams.env-thresh p)
+     @(WavePdeParams.spark-gain p)
+     @(WavePdeParams.spark-thresh p)])
+)
+
+(deftype WavePdeGrid [
+  dim       Int
+  cell-h    Double
+  wall-mode Int            ;; 0 = periodic wrap, 1 = closed zero-flux reflecting cavity walls
+  sdf       (Array Double) ;; N^3 signed distance (> 0 open medium, < 0 solid reflector)
+  alpha     (Array Double) ;; N^3 cut-cell open volume fraction
+  apertures (Array Double) ;; 6 * N^3 staggered symmetric face apertures
+  phi       (Array Double) ;; Fast wave field Phi
+  phi-v     (Array Double) ;; Fast wave velocity dPhi/dt
+  psi       (Array Double) ;; Slow excitable envelope field Psi
+  psi-v     (Array Double) ;; Slow envelope velocity dPsi/dt
+  src-phi   (Array Double) ;; External pacemaker / acoustic source
+  scratch-p (Array Double) ;; Reusable acceleration scratch (0 per-step allocations!)
+  scratch-q (Array Double)
+])
+
+(defmodule WavePde
+  (defn idx [grid x y z]
+    (let [n @(WavePdeGrid.dim grid)]
+      (+ (* (+ (* z n) y) n) x)))
+
+  (defn bake-cutcells! [grid]
+    (cwpde-bake-cutcells
+      @(WavePdeGrid.dim grid)
+      @(WavePdeGrid.cell-h grid)
+      @(WavePdeGrid.wall-mode grid)
+      (cblas-dbl-arr-ptr (WavePdeGrid.sdf grid))
+      (cblas-dbl-arr-ptr (WavePdeGrid.alpha grid))
+      (cblas-dbl-arr-ptr (WavePdeGrid.apertures grid))))
+
+  (defn new [requested-dim cell-h wall-mode]
+    (let [n    (if (> requested-dim 4) requested-dim 4)
+          h    (if (> cell-h 0.05) cell-h 1.0)
+          wm   (if (> wall-mode 0) 1 0)
+          tot  (* (* n n) n)
+          far  1000.0
+          one  1.0
+          zero 0.0
+          g    (WavePdeGrid.init
+                 n h wm
+                 (Array.replicate tot &far)
+                 (Array.replicate tot &one)
+                 (Array.replicate (* tot 6) &one)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero))]
+      (do
+        (bake-cutcells! &g)
+        g)))
+
+  ;; Carve a curved solid sphere reflector (`sdf = |p - c| - r`) and rebake cut-cell apertures
+  (defn add-sphere-obstacle! [grid cx cy cz radius]
+    (let [n @(WavePdeGrid.dim grid)
+          h @(WavePdeGrid.cell-h grid)]
+      (do
+        (for [z 0 n]
+          (for [y 0 n]
+            (for [x 0 n]
+              (let [px (* (+ (Double.from-int x) 0.5) h)
+                    py (* (+ (Double.from-int y) 0.5) h)
+                    pz (* (+ (Double.from-int z) 0.5) h)
+                    dx (- px cx) dy (- py cy) dz (- pz cz)
+                    sd (- (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz)))) radius)
+                    i  (idx grid x y z)]
+                (when (< sd @(Array.unsafe-nth (WavePdeGrid.sdf grid) i))
+                  (Array.aset! (WavePdeGrid.sdf grid) i sd))))))
+        (bake-cutcells! grid))))
+
+  ;; Stamp an impermeable planar solid SDF wall slab across `[lo-pos .. hi-pos]` along `axis` (0=X, 1=Y, 2=Z)
+  (defn add-slab-wall! [grid axis lo-pos hi-pos]
+    (let [n   @(WavePdeGrid.dim grid)
+          h   @(WavePdeGrid.cell-h grid)
+          mid (* 0.5 (+ lo-pos hi-pos))
+          hw  (* 0.5 (- hi-pos lo-pos))]
+      (do
+        (for [z 0 n]
+          (for [y 0 n]
+            (for [x 0 n]
+              (let [c  (if (= axis 0) x (if (= axis 1) y z))
+                    p  (* (+ (Double.from-int c) 0.5) h)
+                    sd (- (Double.abs (- p mid)) hw)
+                    i  (idx grid x y z)]
+                (when (< sd @(Array.unsafe-nth (WavePdeGrid.sdf grid) i))
+                  (Array.aset! (WavePdeGrid.sdf grid) i sd))))))
+        (bake-cutcells! grid))))
+
+  ;; Seed a smooth Gaussian wave packet into `phi` at `(cx, cy, cz)` with radius `sigma` and `amp`
+  (defn seed-gaussian-phi! [grid cx cy cz sigma amp]
+    (let [n     @(WavePdeGrid.dim grid)
+          h     @(WavePdeGrid.cell-h grid)
+          inv2s (/ -0.5 (* sigma sigma))]
+      (for [z 0 n]
+        (for [y 0 n]
+          (for [x 0 n]
+            (let [i (idx grid x y z)]
+              (when (> @(Array.unsafe-nth (WavePdeGrid.alpha grid) i) 0.01)
+                (let [dx (- (* (+ (Double.from-int x) 0.5) h) cx)
+                      dy (- (* (+ (Double.from-int y) 0.5) h) cy)
+                      dz (- (* (+ (Double.from-int z) 0.5) h) cz)
+                      r2 (+ (* dx dx) (+ (* dy dy) (* dz dz)))
+                      v  (* amp (Double.exp (* inv2s r2)))]
+                  (Array.aset! (WavePdeGrid.phi grid) i
+                    (+ @(Array.unsafe-nth (WavePdeGrid.phi grid) i) v))))))))))
+
+  ;; Advance `substeps` symplectic Euler or Velocity-Verlet substeps of size `dt`
+  (defn step! [grid params integrator dt substeps]
+    (let [cfg   (WavePdeParams.to-array params)
+          cfg-p (cblas-dbl-arr-ptr &cfg)
+          steps (if (> substeps 1) substeps 1)]
+      (for [s 0 steps]
+        (cwpde-step
+          @(WavePdeGrid.dim grid)
+          @(WavePdeGrid.cell-h grid)
+          @(WavePdeGrid.wall-mode grid)
+          integrator
+          dt
+          cfg-p
+          (cblas-dbl-arr-ptr (WavePdeGrid.sdf grid))
+          (cblas-dbl-arr-ptr (WavePdeGrid.alpha grid))
+          (cblas-dbl-arr-ptr (WavePdeGrid.apertures grid))
+          (cblas-dbl-arr-ptr (WavePdeGrid.phi grid))
+          (cblas-dbl-arr-ptr (WavePdeGrid.phi-v grid))
+          (cblas-dbl-arr-ptr (WavePdeGrid.psi grid))
+          (cblas-dbl-arr-ptr (WavePdeGrid.psi-v grid))
+          (cblas-dbl-arr-ptr (WavePdeGrid.src-phi grid))
+          (cblas-dbl-arr-ptr (WavePdeGrid.scratch-p grid))
+          (cblas-dbl-arr-ptr (WavePdeGrid.scratch-q grid))))))
+
+  ;; Exact discrete 19-point cut-cell Hamiltonian energy of `(phi, phi_v)`
+  (defn hamiltonian-energy-phi [grid params]
+    (let [cfg (WavePdeParams.to-array params)]
+      (cwpde-energy-phi
+        @(WavePdeGrid.dim grid)
+        @(WavePdeGrid.cell-h grid)
+        @(WavePdeGrid.wall-mode grid)
+        (cblas-dbl-arr-ptr &cfg)
+        (cblas-dbl-arr-ptr (WavePdeGrid.sdf grid))
+        (cblas-dbl-arr-ptr (WavePdeGrid.alpha grid))
+        (cblas-dbl-arr-ptr (WavePdeGrid.apertures grid))
+        (cblas-dbl-arr-ptr (WavePdeGrid.phi grid))
+        (cblas-dbl-arr-ptr (WavePdeGrid.phi-v grid))
+        (cblas-dbl-arr-ptr (WavePdeGrid.psi grid)))))
+
+  ;; Peak `|phi|` and `|psi|` inside `[x-lo .. x-hi)` for leakage & excitable propagation checks
+  (defn max-abs-phi-in-x-range [grid x-lo x-hi]
+    (let [n   @(WavePdeGrid.dim grid)
+          lo  (Int.clamp 0 n x-lo)
+          hi  (Int.clamp lo n x-hi)
+          phi (WavePdeGrid.phi grid)
+          mx  0.0]
+      (do
+        (for [z 0 n]
+          (for [y 0 n]
+            (for [x lo hi]
+              (let [v (Double.abs @(Array.unsafe-nth phi (idx grid x y z)))]
+                (when (> v mx) (set! mx v))))))
+        mx)))
+
+  (defn max-abs-psi-in-x-range [grid x-lo x-hi]
+    (let [n   @(WavePdeGrid.dim grid)
+          lo  (Int.clamp 0 n x-lo)
+          hi  (Int.clamp lo n x-hi)
+          psi (WavePdeGrid.psi grid)
+          mx  0.0]
+      (do
+        (for [z 0 n]
+          (for [y 0 n]
+            (for [x lo hi]
+              (let [v (Double.abs @(Array.unsafe-nth psi (idx grid x y z)))]
+                (when (> v mx) (set! mx v))))))
+        mx)))
+)

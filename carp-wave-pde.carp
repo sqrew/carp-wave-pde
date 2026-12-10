@@ -1,0 +1,10 @@
+;; =============================================================================
+;; carp-wave-pde / carp-wave-pde.carp
+;; Standalone 3D Wave, Acoustics, Klein-Gordon & Coupled Excitable-Media (`Phi, Psi`)
+;; PDE Library (built on `carp-blas` for sparse-brick layout & cooperative halo aprons)
+;;   - `wave_pde.carp`      : CPU 19-point O(k^4) cut-cell symplectic Euler & Verlet solver
+;;   - `wave_pde_wgsl.carp` : Dawn/Tint-strict WGSL `(B+2)^3` LDS wave & envelope atlas kernels
+;; =============================================================================
+
+(load "wave_pde.carp")
+(load "wave_pde_wgsl.carp")

@@ -1,0 +1,373 @@
+;; =============================================================================
+;; carp-wave-pde / wave_pde_wgsl.carp
+;; Dawn/Tint-Strict Sparse-Brick 3D Wave, Acoustics, Klein-Gordon & Coupled
+;; Excitable-Media (`Phi, Psi`) WGSL Compute Generators (built on `carp-blas`):
+;;   1. `laplacian19-apron-helpers-wgsl` — 19-Point O(k^4)-Isotropic & Cut-Cell
+;;      Flux-Form Curved-Obstacle-Reflecting Laplacian (`min(beta_a, beta_b)` edges)
+;;      over a `(B+2)^3` Shared-Memory Halo Apron
+;;   2. `wave-step-wgsl`                 — Indirect Sparse-Brick (`B=4` or `B=8`)
+;;      Symplectic Coupled `(Phi, Phi_v, Psi, Psi_v)` Wave / Klein-Gordon / Duffing /
+;;      Excitable-Media Solver (0 early returns above `workgroupBarrier()`)
+;;   3. `pack-wave-envelope-atlas-wgsl`  — Indirect 2x-Downsampled Guttered
+;;      (`B=8 -> 6^3`, `B=4 -> 4^3`) Wave-Envelope `rgba16float` 3D Brick Atlas Packer
+;; =============================================================================
+
+(defmodule WavePdeWGSL
+  (defn- norm-bdim [brick-dim]
+    (if (<= brick-dim 4) 4 8))
+
+  ;; 1. Composable `(B+2)^3` LDS Apron 19-Point O(k^4) Isotropic & Cut-Cell Flux-Form Laplacian
+  (defn laplacian19-apron-helpers-wgsl [brick-dim]
+    (let [bd   (norm-bdim brick-dim)
+          gdim (+ bd 2)
+          gvox (* (* gdim gdim) gdim)]
+      (String.concat &[
+        @"// --- carp-wave-pde: " (Int.str gdim) @"^3 LDS Apron 19-Point Isotropic & Cut-Cell Laplacian ---\n"
+        @"var<workgroup> wg_slots: array<u32, 27>;\n"
+        @"var<workgroup> smem_w:   array<vec2<f32>, " (Int.str gvox) @">;\n"
+        @"var<workgroup> smem_sdf: array<f32, " (Int.str gvox) @">;\n\n"
+        @"fn cwpde_apron_idx(sx: u32, sy: u32, sz: u32) -> u32 {\n"
+        @"    return (sz * " (Int.str gdim) @"u + sy) * " (Int.str gdim) @"u + sx;\n"
+        @"}\n\n"
+        @"fn cwpde_open_vol(sdf_v: f32, cell_h: f32) -> f32 {\n"
+        @"    return clamp(0.5 + sdf_v / max(0.5, cell_h), 0.0, 1.0);\n"
+        @"}\n\n"
+        @"fn cwpde_face_beta(sdf_me: f32, sdf_nb: f32, cell_h: f32) -> f32 {\n"
+        @"    let a_me = cwpde_open_vol(sdf_me, cell_h);\n"
+        @"    let a_nb = cwpde_open_vol(sdf_nb, cell_h);\n"
+        @"    if (a_me <= 0.01 || a_nb <= 0.01) {\n"
+        @"        return 0.0;\n"
+        @"    }\n"
+        @"    return clamp(0.5 + 0.5 * (sdf_me + sdf_nb) / max(0.5, cell_h), 0.0, 1.0);\n"
+        @"}\n\n"
+        @"fn cwpde_eval_laplacian19(sx: u32, sy: u32, sz: u32, cell_h: f32) -> vec2<f32> {\n"
+        @"    let c_idx  = cwpde_apron_idx(sx, sy, sz);\n"
+        @"    let s_me   = smem_sdf[c_idx];\n"
+        @"    let alpha  = cwpde_open_vol(s_me, cell_h);\n"
+        @"    if (alpha <= 0.01) {\n"
+        @"        return vec2<f32>(0.0);\n"
+        @"    }\n"
+        @"    let wc     = smem_w[c_idx];\n"
+        @"    let inv_h2 = 1.0 / max(0.25, cell_h * cell_h);\n"
+        @"    let i_xp   = cwpde_apron_idx(sx + 1u, sy, sz);\n"
+        @"    let i_xm   = cwpde_apron_idx(sx - 1u, sy, sz);\n"
+        @"    let i_yp   = cwpde_apron_idx(sx, sy + 1u, sz);\n"
+        @"    let i_ym   = cwpde_apron_idx(sx, sy - 1u, sz);\n"
+        @"    let i_zp   = cwpde_apron_idx(sx, sy, sz + 1u);\n"
+        @"    let i_zm   = cwpde_apron_idx(sx, sy, sz - 1u);\n\n"
+        @"    let bxp = cwpde_face_beta(s_me, smem_sdf[i_xp], cell_h);\n"
+        @"    let bxm = cwpde_face_beta(s_me, smem_sdf[i_xm], cell_h);\n"
+        @"    let byp = cwpde_face_beta(s_me, smem_sdf[i_yp], cell_h);\n"
+        @"    let bym = cwpde_face_beta(s_me, smem_sdf[i_ym], cell_h);\n"
+        @"    let bzp = cwpde_face_beta(s_me, smem_sdf[i_zp], cell_h);\n"
+        @"    let bzm = cwpde_face_beta(s_me, smem_sdf[i_zm], cell_h);\n\n"
+        @"    let open6 = bxp > 0.999 && bxm > 0.999 && byp > 0.999 && bym > 0.999 && bzp > 0.999 && bzm > 0.999;\n"
+        @"    if (open6 && s_me > 2.2 * cell_h) {\n"
+        @"        let face_sum = smem_w[i_xp] + smem_w[i_xm] + smem_w[i_yp] + smem_w[i_ym] + smem_w[i_zp] + smem_w[i_zm];\n"
+        @"        let edge_sum =\n"
+        @"            smem_w[cwpde_apron_idx(sx + 1u, sy + 1u, sz)] + smem_w[cwpde_apron_idx(sx + 1u, sy - 1u, sz)] +\n"
+        @"            smem_w[cwpde_apron_idx(sx - 1u, sy + 1u, sz)] + smem_w[cwpde_apron_idx(sx - 1u, sy - 1u, sz)] +\n"
+        @"            smem_w[cwpde_apron_idx(sx + 1u, sy, sz + 1u)] + smem_w[cwpde_apron_idx(sx + 1u, sy, sz - 1u)] +\n"
+        @"            smem_w[cwpde_apron_idx(sx - 1u, sy, sz + 1u)] + smem_w[cwpde_apron_idx(sx - 1u, sy, sz - 1u)] +\n"
+        @"            smem_w[cwpde_apron_idx(sx, sy + 1u, sz + 1u)] + smem_w[cwpde_apron_idx(sx, sy + 1u, sz - 1u)] +\n"
+        @"            smem_w[cwpde_apron_idx(sx, sy - 1u, sz + 1u)] + smem_w[cwpde_apron_idx(sx, sy - 1u, sz - 1u)];\n"
+        @"        return ((2.0 * face_sum + edge_sum - 24.0 * wc) * (1.0 / 6.0)) * inv_h2;\n"
+        @"    }\n\n"
+        @"    let f_flux =\n"
+        @"        bxp * (smem_w[i_xp] - wc) + bxm * (smem_w[i_xm] - wc) +\n"
+        @"        byp * (smem_w[i_yp] - wc) + bym * (smem_w[i_ym] - wc) +\n"
+        @"        bzp * (smem_w[i_zp] - wc) + bzm * (smem_w[i_zm] - wc);\n\n"
+        @"    let e_flux =\n"
+        @"        min(bxp, byp) * (smem_w[cwpde_apron_idx(sx + 1u, sy + 1u, sz)] - wc) +\n"
+        @"        min(bxp, bym) * (smem_w[cwpde_apron_idx(sx + 1u, sy - 1u, sz)] - wc) +\n"
+        @"        min(bxm, byp) * (smem_w[cwpde_apron_idx(sx - 1u, sy + 1u, sz)] - wc) +\n"
+        @"        min(bxm, bym) * (smem_w[cwpde_apron_idx(sx - 1u, sy - 1u, sz)] - wc) +\n"
+        @"        min(bxp, bzp) * (smem_w[cwpde_apron_idx(sx + 1u, sy, sz + 1u)] - wc) +\n"
+        @"        min(bxp, bzm) * (smem_w[cwpde_apron_idx(sx + 1u, sy, sz - 1u)] - wc) +\n"
+        @"        min(bxm, bzp) * (smem_w[cwpde_apron_idx(sx - 1u, sy, sz + 1u)] - wc) +\n"
+        @"        min(bxm, bzm) * (smem_w[cwpde_apron_idx(sx - 1u, sy, sz - 1u)] - wc) +\n"
+        @"        min(byp, bzp) * (smem_w[cwpde_apron_idx(sx, sy + 1u, sz + 1u)] - wc) +\n"
+        @"        min(byp, bzm) * (smem_w[cwpde_apron_idx(sx, sy + 1u, sz - 1u)] - wc) +\n"
+        @"        min(bym, bzp) * (smem_w[cwpde_apron_idx(sx, sy - 1u, sz + 1u)] - wc) +\n"
+        @"        min(bym, bzm) * (smem_w[cwpde_apron_idx(sx, sy - 1u, sz - 1u)] - wc);\n\n"
+        @"    return ((2.0 * f_flux + e_flux) / (6.0 * max(0.18, alpha))) * inv_h2;\n"
+        @"}\n"
+      ])))
+
+  ;; 2. Complete Indirect Sparse-Brick Coupled 3D Wave / Klein-Gordon / Excitable-Media WGSL
+  ;;    Parameterized for `brick-dim` (`4` -> `6^3` LDS apron, `4x4x4` workgroup;
+  ;;    `8` -> `10^3` LDS apron, `8x8x4` workgroup) and `cap-pow2`.
+  ;;    Zero early returns above any `workgroupBarrier()`.
+  (defn wave-step-wgsl [brick-dim cap-pow2]
+    (let [bd       (norm-bdim brick-dim)
+          cap      (cslab-next-pow2 (if (> cap-pow2 4) cap-pow2 4))
+          wg-attr  (if (= bd 4) @"@workgroup_size(4, 4, 4)" @"@workgroup_size(8, 8, 4)")
+          wg-th    (if (= bd 4) 64 256)
+          tid-expr (if (= bd 4) @"(lid.z << 4u) | (lid.y << 2u) | lid.x" @"(lid.z << 6u) | (lid.y << 3u) | lid.x")
+          z-passes (if (= bd 4) 1 2)]
+      (String.concat &[
+        (BlasWGSL.common-bitmask-wgsl)
+        (BlasWGSL.bcoord-codec-wgsl)
+        (BlasActiveWGSL.brick-indexing-wgsl bd)
+        (laplacian19-apron-helpers-wgsl bd)
+        @"
+struct WaveGpuUni {
+    grid_n:    u32,
+    src_ping:  u32,
+    sub_idx:   u32,
+    pad0:      u32,
+    dom:       vec4<f32>, // x=dt, y=cell_h, z=wall_mode, w=clamp_amp
+    phi_cfg:   vec4<f32>, // x=c2_phi, y=m2_phi, z=duffing_phi, w=damp_phi
+    psi_cfg:   vec4<f32>, // x=c2_psi, y=bistable_psi, z=duffing_psi, w=damp_psi
+    drive_cfg: vec4<f32>, // x=couple_gain, y=env_thresh, z=spark_gain, w=spark_thresh
+};
+
+const CWPDE_CAP: u32 = " (Int.str cap) @"u;
+
+@group(0) @binding(0) var<uniform> wu: WaveGpuUni;
+@group(0) @binding(1) var<storage, read> wave_in: array<vec4<f32>>;  // (phi, phi_v, psi, psi_v)
+@group(0) @binding(2) var<storage, read> med_in: array<vec2<f32>>;   // x=sdf, y=src_phi
+@group(0) @binding(3) var<storage, read> nav_in: array<u32>;
+@group(0) @binding(4) var<storage, read_write> wave_out: array<vec4<f32>>;
+
+fn wp_act_off(mb: u32, ping: u32) -> u32 { return 16u + select(0u, mb, ping != 0u); }
+fn wp_dir_off(mb: u32) -> u32 { return 16u + 4u * mb; }
+
+@compute " (String.copy &wg-attr) @"
+fn cs_main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id)        wid: vec3<u32>
+) {
+    let gn_u      = wu.grid_n;
+    let pt_dim    = gn_u >> CBLAS_BRICK_SHIFT;
+    let pt_i      = i32(pt_dim);
+    let mb        = CWPDE_CAP;
+    let wall_mode = wu.dom.z;
+    let cell_h    = max(0.5, wu.dom.y);
+    let tid       = " (String.copy &tid-expr) @";
+
+    let b_pk = nav_in[wp_act_off(mb, wu.src_ping) + wid.x];
+    let bc   = cblas_unpack_bcoord(b_pk);
+    let pt_o = wp_dir_off(mb);
+
+    if (tid < 27u) {
+        let dz  = i32(tid / 9u) - 1;
+        let rem = tid % 9u;
+        let dy  = i32(rem / 3u) - 1;
+        let dx  = i32(rem % 3u) - 1;
+        let nbx = i32(bc.x) + dx;
+        let nby = i32(bc.y) + dy;
+        let nbz = i32(bc.z) + dz;
+        if (wall_mode > 0.5 && (nbx < 0 || nbx >= pt_i || nby < 0 || nby >= pt_i || nbz < 0 || nbz >= pt_i)) {
+            wg_slots[tid] = CBLAS_EMPTY_BRICK;
+        } else {
+            wg_slots[tid] = nav_in[pt_o + cblas_pt_flat(cblas_wrap_n(nbx, pt_i), cblas_wrap_n(nby, pt_i), cblas_wrap_n(nbz, pt_i), pt_dim)];
+        }
+    }
+    workgroupBarrier();
+
+    // Cooperatively populate `(B+2)^3` (Phi, Psi) + SDF shared-memory halo apron!
+    let gd     = CBLAS_GUTTER_DIM;
+    let hi_edg = gd - 1u;
+    for (var idx = tid; idx < CBLAS_GUTTER_VOX; idx = idx + " (Int.str wg-th) @"u) {
+        let sx  = idx % gd;
+        let tmp = idx / gd;
+        let sy  = tmp % gd;
+        let sz  = tmp / gd;
+        let ox  = select(select(0, -1, sx == 0u), 1, sx == hi_edg);
+        let oy  = select(select(0, -1, sy == 0u), 1, sy == hi_edg);
+        let oz  = select(select(0, -1, sz == 0u), 1, sz == hi_edg);
+        let ns  = wg_slots[cblas_nb27_idx(ox, oy, oz)];
+
+        let raw_gx = i32(bc.x * CBLAS_BRICK_DIM) + i32(sx) - 1;
+        let raw_gy = i32(bc.y * CBLAS_BRICK_DIM) + i32(sy) - 1;
+        let raw_gz = i32(bc.z * CBLAS_BRICK_DIM) + i32(sz) - 1;
+        let oob    = wall_mode > 0.5 && (raw_gx < 0 || raw_gx >= i32(gn_u) || raw_gy < 0 || raw_gy >= i32(gn_u) || raw_gz < 0 || raw_gz >= i32(gn_u));
+
+        var w2 = vec2<f32>(0.0);
+        var sd = select(1000.0, -1000.0, oob);
+        if (!oob && ns < mb) {
+            let lx  = u32((i32(sx) - 1 + " (Int.str bd) @") & " (Int.str (- bd 1)) @");
+            let ly  = u32((i32(sy) - 1 + " (Int.str bd) @") & " (Int.str (- bd 1)) @");
+            let lz  = u32((i32(sz) - 1 + " (Int.str bd) @") & " (Int.str (- bd 1)) @");
+            let vid = cblas_brick_vox_idx(ns, lx, ly, lz);
+            w2 = wave_in[vid].xz;
+            sd = med_in[vid].x;
+        }
+        smem_w[idx]   = w2;
+        smem_sdf[idx] = sd;
+    }
+    workgroupBarrier();
+
+    let my_slot = wg_slots[13];
+    if (my_slot >= mb) {
+        return;
+    }
+
+    let dt_w  = wu.dom.x;
+    let vmax  = max(2.0, wu.dom.w);
+    let sx    = lid.x + 1u;
+    let sy    = lid.y + 1u;
+
+    for (var zh = 0u; zh < " (Int.str z-passes) @"u; zh = zh + 1u) {
+        let lz    = lid.z + zh * 4u;
+        let sz    = lz + 1u;
+        let vid   = cblas_brick_vox_idx(my_slot, lid.x, lid.y, lz);
+        let med   = med_in[vid];
+        let alpha = cwpde_open_vol(med.x, cell_h);
+        if (alpha <= 0.01) {
+            wave_out[vid] = vec4<f32>(0.0);
+            continue;
+        }
+
+        let lap   = cwpde_eval_laplacian19(sx, sy, sz, cell_h);
+        let w_c   = wave_in[vid];
+        let phi   = w_c.x;
+        let phi_v = w_c.y;
+        let psi   = w_c.z;
+        let psi_v = w_c.w;
+
+        let acc_phi = wu.phi_cfg.x * lap.x
+                    - wu.phi_cfg.y * phi
+                    - wu.phi_cfg.z * (phi * phi * phi)
+                    - wu.phi_cfg.w * phi_v
+                    + med.y;
+
+        let phi_v_next = clamp(phi_v + dt_w * acc_phi, -vmax * 2.0, vmax * 2.0);
+        let phi_next   = clamp(phi   + dt_w * phi_v_next, -vmax, vmax);
+
+        let env_phi   = phi_next * phi_next + 0.35 * phi_v_next * phi_v_next;
+        let spark_e   = max(env_phi, 0.42 * abs(lap.x));
+        let drive_psi = wu.drive_cfg.x * max(0.0, env_phi - wu.drive_cfg.y)
+                      + wu.drive_cfg.z * max(0.0, spark_e - wu.drive_cfg.w);
+
+        let acc_psi = wu.psi_cfg.x * lap.y
+                    + drive_psi
+                    + wu.psi_cfg.y * psi
+                    - wu.psi_cfg.z * (psi * psi * psi)
+                    - wu.psi_cfg.w * psi_v;
+
+        let psi_v_next = clamp(psi_v + dt_w * acc_psi, -vmax * 2.0, vmax * 2.0);
+        let psi_next   = clamp(psi   + dt_w * psi_v_next, -vmax, vmax);
+
+        wave_out[vid] = vec4<f32>(phi_next, phi_v_next, psi_next, psi_v_next);
+    }
+}
+"
+      ])))
+
+  ;; 3. Indirect 2x-Downsampled Guttered Wave-Envelope `rgba16float` 3D Brick Atlas Packer WGSL
+  ;;    - For `brick-dim = 8`: `2x` downsample -> `4^3` interior + 1-texel gutter = `6^3` (`@workgroup_size(6, 6, 6)`)
+  ;;    - For `brick-dim = 4`: `2x` downsample -> `2^3` interior + 1-texel gutter = `4^3` (`@workgroup_size(4, 4, 4)`)
+  ;;    Zero early returns above `workgroupBarrier()`.
+  (defn pack-wave-envelope-atlas-wgsl [brick-dim cap-pow2]
+    (let [bd       (norm-bdim brick-dim)
+          cap      (cslab-next-pow2 (if (> cap-pow2 4) cap-pow2 4))
+          edim     (+ (/ bd 2) 2) ;; 6 for B=8, 4 for B=4
+          edim-s   (Int.str edim)]
+      (String.concat &[
+        (BlasWGSL.common-bitmask-wgsl)
+        (BlasWGSL.bcoord-codec-wgsl)
+        (BlasActiveWGSL.brick-indexing-wgsl bd)
+        @"
+struct WaveEnvPackUni {
+    grid_n:    u32,
+    src_ping:  u32,
+    wall_mode: f32,
+    pad0:      u32,
+};
+
+const CWPDE_ENV_CAP:  u32 = " (Int.str cap) @"u;
+const CWPDE_ENV_TILE: i32 = " (String.copy &edim-s) @";
+
+@group(0) @binding(0) var<uniform> eu: WaveEnvPackUni;
+@group(0) @binding(1) var<storage, read> wave_in: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> nav_in: array<u32>;
+@group(0) @binding(3) var env_atlas_w: texture_storage_3d<rgba16float, write>;
+
+var<workgroup> wg_slots: array<u32, 27>;
+
+fn we_act_off(mb: u32, ping: u32) -> u32 { return 16u + select(0u, mb, ping != 0u); }
+fn we_dir_off(mb: u32) -> u32 { return 16u + 4u * mb; }
+
+fn load_wave_env_sample(bx_off: i32, by_off: i32, bz_off: i32, mb: u32) -> vec3<f32> {
+    let b_i  = i32(CBLAS_BRICK_DIM);
+    let ox   = select(select(0, -1, bx_off < 0), 1, bx_off >= b_i);
+    let oy   = select(select(0, -1, by_off < 0), 1, by_off >= b_i);
+    let oz   = select(select(0, -1, bz_off < 0), 1, bz_off >= b_i);
+    let slot = wg_slots[cblas_nb27_idx(ox, oy, oz)];
+    if (slot >= mb) {
+        return vec3<f32>(0.0);
+    }
+    let lx = u32((bx_off + b_i) & i32(CBLAS_BRICK_MASK));
+    let ly = u32((by_off + b_i) & i32(CBLAS_BRICK_MASK));
+    let lz = u32((bz_off + b_i) & i32(CBLAS_BRICK_MASK));
+    let wv = wave_in[cblas_brick_vox_idx(slot, lx, ly, lz)];
+    let ev = wv.x * wv.x + 0.35 * wv.y * wv.y;
+    return vec3<f32>(abs(wv.x), max(0.0, wv.z), ev);
+}
+
+@compute @workgroup_size(" (String.copy &edim-s) @", " (String.copy &edim-s) @", " (String.copy &edim-s) @")
+fn cs_main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id)        wid: vec3<u32>
+) {
+    let gn_u   = eu.grid_n;
+    let pt_dim = gn_u >> CBLAS_BRICK_SHIFT;
+    let pt_i   = i32(pt_dim);
+    let mb     = CWPDE_ENV_CAP;
+    let tid    = (lid.z * " (String.copy &edim-s) @"u + lid.y) * " (String.copy &edim-s) @"u + lid.x;
+
+    let b_pk = nav_in[we_act_off(mb, eu.src_ping) + wid.x];
+    let bc   = cblas_unpack_bcoord(b_pk);
+    let pt_o = we_dir_off(mb);
+
+    if (tid < 27u) {
+        let dz  = i32(tid / 9u) - 1;
+        let rem = tid % 9u;
+        let dy  = i32(rem / 3u) - 1;
+        let dx  = i32(rem % 3u) - 1;
+        let nbx = i32(bc.x) + dx;
+        let nby = i32(bc.y) + dy;
+        let nbz = i32(bc.z) + dz;
+        if (eu.wall_mode > 0.5 && (nbx < 0 || nbx >= pt_i || nby < 0 || nby >= pt_i || nbz < 0 || nbz >= pt_i)) {
+            wg_slots[tid] = CBLAS_EMPTY_BRICK;
+        } else {
+            wg_slots[tid] = nav_in[pt_o + cblas_pt_flat(cblas_wrap_n(nbx, pt_i), cblas_wrap_n(nby, pt_i), cblas_wrap_n(nbz, pt_i), pt_dim)];
+        }
+    }
+    workgroupBarrier();
+
+    let my_slot = wg_slots[13];
+    if (my_slot >= mb) {
+        return;
+    }
+
+    let g      = cblas_atlas_grid(mb);
+    let ag     = g.x;
+    let ash    = g.y;
+    let eb_ori = vec3<i32>(
+        i32(my_slot & (ag - 1u)) * CWPDE_ENV_TILE,
+        i32((my_slot >> ash) & (ag - 1u)) * CWPDE_ENV_TILE,
+        i32(my_slot >> (ash * 2u)) * CWPDE_ENV_TILE
+    );
+
+    let x0 = i32(lid.x) * 2 - 2;
+    let y0 = i32(lid.y) * 2 - 2;
+    let z0 = i32(lid.z) * 2 - 2;
+
+    var acc = vec3<f32>(0.0);
+    for (var dz = 0; dz < 2; dz = dz + 1) {
+        for (var dy = 0; dy < 2; dy = dy + 1) {
+            for (var dx = 0; dx < 2; dx = dx + 1) {
+                acc = acc + load_wave_env_sample(x0 + dx, y0 + dy, z0 + dz, mb);
+            }
+        }
+    }
+    let avg = acc * 0.125;
+    let occ = select(0.0, max(0.05, avg.x + avg.y), (avg.x + avg.y) > 1.0e-4);
+    textureStore(env_atlas_w, eb_ori + vec3<i32>(lid), vec4<f32>(avg, occ));
+}
+"
+      ])))
+)
