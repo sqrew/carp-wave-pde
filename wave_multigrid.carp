@@ -1,0 +1,243 @@
+;; =============================================================================
+;; carp-wave-pde / wave_multigrid.carp
+;; Preallocated Zero-Malloc 3D Geometric Multigrid V-Cycle Elliptic / Helmholtz
+;; Solver (`(-nabla^2 + sigma) u = rhs`) & MAC Incompressible Velocity Projector!
+;;
+;; Capabilities:
+;;   - `WAVE_MG_PERIODIC`  (`0`): Periodic 3D torus
+;;   - `WAVE_MG_NEUMANN`   (`1`): Closed zero-flux Neumann cavity (auto zero-mean gauge for `sigma == 0`!)
+;;   - `WAVE_MG_DIRICHLET` (`2`): Homogeneous Dirichlet `u = 0` outer box boundary
+;;   - Arbitrary internal solid Neumann obstacles (`add-sphere-obstacle!`, `add-box-obstacle!`)
+;;   - `project-mac-velocity!`: Exact FVM face-staggered Helmholtz-Hodge projection
+;;     (`div(u) -> 0` around arbitrary solid spheres & walls in 6..10 V-Cycles!)
+;; =============================================================================
+
+(use Double)
+
+(def WAVE_MG_PERIODIC  0)
+(def WAVE_MG_NEUMANN   1)
+(def WAVE_MG_DIRICHLET 2)
+
+(deftemplate cwpde-byte-arr-ptr (Fn [(Ref (Array Byte) q)] (Ptr Byte))
+  "uint8_t* $NAME(Array* a)" "$DECL { return (uint8_t*)a->data; }")
+
+(deftemplate cwpde-mg-coarsen-c (Fn [(Ptr Byte) Int Int Int] ())
+  "void $NAME(uint8_t* sp, int fo, int cn, int co)"
+  "$DECL { cwpde_mg_coarsen_solid_c(sp + fo, cn, sp + co); }")
+
+(deftemplate cwpde-mg-residual-top-c (Fn [(Ptr Double) (Ptr Double) (Ptr Byte)
+                                          Int Double Double Int (Ptr Double)] Double)
+  "double $NAME(double* u, double* rhs, uint8_t* sol, int n, double h, double sig, int wm, double* res)"
+  "$DECL { return cwpde_mg_residual_c(u, rhs, sol, n, h, sig, wm, res); }")
+
+(deftemplate cwpde-mg-solve-pyr-c (Fn [Int Int Double Double Int Int Int Int
+                                       (Ptr Int) (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Byte)] Double)
+  "double $NAME(int nl, int tn, double th, double sig, int wm, int vc, int pre, int post,
+                int* offs, double* u, double* rhs, double* res, uint8_t* sol)"
+  "$DECL { return cwpde_mg_solve_c(nl, tn, th, sig, wm, vc, pre, post, offs, u, rhs, res, sol); }")
+
+(deftemplate cwpde-mg-mac-div-c (Fn [(Ptr Double) (Ptr Double) (Ptr Double) (Ptr Byte)
+                                     Int Double Int (Ptr Double)] Double)
+  "double $NAME(double* ux, double* uy, double* uz, uint8_t* sol, int n, double h, int wm, double* ondiv)"
+  "$DECL { return cwpde_mg_eval_mac_divergence_c(ux, uy, uz, sol, n, h, wm, ondiv); }")
+
+(deftemplate cwpde-mg-mac-sub-c (Fn [(Ptr Double) (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Byte)
+                                     Int Double Int] ())
+  "void $NAME(double* ux, double* uy, double* uz, double* p, uint8_t* sol, int n, double h, int wm)"
+  "$DECL { cwpde_mg_subtract_mac_grad_p_c(ux, uy, uz, p, sol, n, h, wm); }")
+
+(deftype WaveMgSolver [
+  dim        Int          ;; Power-of-two top-level grid dimension (`16, 32, 64, 128`)
+  num-levels Int          ;; Number of dyadic levels down to `4^3`
+  cell-h     Double       ;; Top-level cell spacing `h`
+  wall-mode  Int          ;; `0` = periodic, `1` = Neumann zero-flux, `2` = Dirichlet `u=0`
+  lv-offs    (Array Int)  ;; Start index of each level `0 .. num-levels - 1`
+  u-pyr      (Array Double)
+  rhs-pyr    (Array Double)
+  res-pyr    (Array Double)
+  sol-pyr    (Array Byte) ;; `0b` = open medium, `1b` = impermeable solid Neumann obstacle
+])
+
+(defmodule WaveMultigrid
+  (defn- next-pow2-dim [d]
+    (let [p 8]
+      (do
+        (while (< p d) (set! p (* p 2)))
+        p)))
+
+  ;; Create a zero-per-solve-malloc 3D Geometric Multigrid V-Cycle hierarchy (`dim -> dim/2 -> ... -> 4`)!
+  (defn new [requested-dim cell-h wall-mode]
+    (let [n     (next-pow2-dim (if (> requested-dim 8) requested-dim 8))
+          h     (if (> cell-h 0.0001) cell-h 1.0)
+          wm    (Int.clamp 0 2 wall-mode)
+          offs  (the (Array Int) [])
+          tot   0
+          cur-n n
+          nlv   0]
+      (do
+        (while (>= cur-n 4)
+          (do
+            (Array.push-back! &offs tot)
+            (set! tot (+ tot (* (* cur-n cur-n) cur-n)))
+            (set! nlv (+ nlv 1))
+            (set! cur-n (/ cur-n 2))))
+        (let [z  0.0
+              zb (Byte.from-int 0)]
+          (WaveMgSolver.init
+            n nlv h wm offs
+            (Array.replicate tot &z)
+            (Array.replicate tot &z)
+            (Array.replicate tot &z)
+            (Array.replicate tot &zb))))))
+
+  (defn idx [mg x y z]
+    (let [n @(WaveMgSolver.dim mg)]
+      (+ (* (+ (* z n) y) n) x)))
+
+  (defn zero-u! [mg]
+    (let [u   (WaveMgSolver.u-pyr mg)
+          tot (Array.length u)]
+      (for [i 0 tot] (Array.aset! u i 0.0))))
+
+  (defn zero-rhs! [mg]
+    (let [r   (WaveMgSolver.rhs-pyr mg)
+          tot (Array.length r)]
+      (for [i 0 tot] (Array.aset! r i 0.0))))
+
+  ;; Coarsen top-level `sol-pyr[0..dim^3)` down through all multigrid levels `1 .. num-levels - 1`
+  (defn rebuild-coarse-solids! [mg]
+    (let [nl   @(WaveMgSolver.num-levels mg)
+          offs (WaveMgSolver.lv-offs mg)
+          sp   (cwpde-byte-arr-ptr (WaveMgSolver.sol-pyr mg))
+          cn   @(WaveMgSolver.dim mg)]
+      (for [lv 0 (- nl 1)]
+        (let [fo @(Array.unsafe-nth offs lv)
+              co @(Array.unsafe-nth offs (+ lv 1))]
+          (do
+            (cwpde-mg-coarsen-c sp fo cn co)
+            (set! cn (/ cn 2)))))))
+
+  (defn clear-solids! [mg]
+    (let [s   (WaveMgSolver.sol-pyr mg)
+          tot (Array.length s)
+          zb  (Byte.from-int 0)]
+      (for [i 0 tot] (Array.aset! s i zb))))
+
+  ;; Stamp a solid spherical Neumann obstacle (`(cx, cy, cz)`, `radius` in world units) and coarsen pyramid!
+  (defn add-sphere-obstacle! [mg cx cy cz radius]
+    (let [n   @(WaveMgSolver.dim mg)
+          h   @(WaveMgSolver.cell-h mg)
+          sol (WaveMgSolver.sol-pyr mg)
+          r2  (* radius radius)
+          one (Byte.from-int 1)]
+      (do
+        (for [z 0 n]
+          (for [y 0 n]
+            (for [x 0 n]
+              (let [px (* (+ (Double.from-int x) 0.5) h)
+                    py (* (+ (Double.from-int y) 0.5) h)
+                    pz (* (+ (Double.from-int z) 0.5) h)
+                    dx (- px cx) dy (- py cy) dz (- pz cz)]
+                (when (<= (+ (* dx dx) (+ (* dy dy) (* dz dz))) r2)
+                  (Array.aset! sol (idx mg x y z) one))))))
+        (rebuild-coarse-solids! mg))))
+
+  ;; Stamp a solid axis-aligned box Neumann obstacle `[bmin .. bmax]` in world units and coarsen pyramid!
+  (defn add-box-obstacle! [mg min-x min-y min-z max-x max-y max-z]
+    (let [n   @(WaveMgSolver.dim mg)
+          h   @(WaveMgSolver.cell-h mg)
+          sol (WaveMgSolver.sol-pyr mg)
+          one (Byte.from-int 1)]
+      (do
+        (for [z 0 n]
+          (for [y 0 n]
+            (for [x 0 n]
+              (let [px (* (+ (Double.from-int x) 0.5) h)
+                    py (* (+ (Double.from-int y) 0.5) h)
+                    pz (* (+ (Double.from-int z) 0.5) h)]
+                (when (and (>= px min-x) (and (<= px max-x)
+                      (and (>= py min-y) (and (<= py max-y)
+                      (and (>= pz min-z) (<= pz max-z))))))
+                  (Array.aset! sol (idx mg x y z) one))))))
+        (rebuild-coarse-solids! mg))))
+
+  (defn is-solid? [mg x y z]
+    (not (= (Byte.to-int @(Array.unsafe-nth (WaveMgSolver.sol-pyr mg) (idx mg x y z))) 0)))
+
+  (defn set-rhs! [mg x y z val]
+    (Array.aset! (WaveMgSolver.rhs-pyr mg) (idx mg x y z) val))
+
+  (defn get-u [mg x y z]
+    @(Array.unsafe-nth (WaveMgSolver.u-pyr mg) (idx mg x y z)))
+
+  (defn set-u! [mg x y z val]
+    (Array.aset! (WaveMgSolver.u-pyr mg) (idx mg x y z) val))
+
+  ;; Evaluate current open-cell L2 RMS residual `||rhs - (-nabla^2 + sigma) u||_rms`
+  (defn rms-residual [mg sigma]
+    (cwpde-mg-residual-top-c
+      (cblas-dbl-arr-ptr (WaveMgSolver.u-pyr mg))
+      (cblas-dbl-arr-ptr (WaveMgSolver.rhs-pyr mg))
+      (cwpde-byte-arr-ptr (WaveMgSolver.sol-pyr mg))
+      @(WaveMgSolver.dim mg)
+      @(WaveMgSolver.cell-h mg)
+      (if (> sigma 0.0) sigma 0.0)
+      @(WaveMgSolver.wall-mode mg)
+      (cblas-dbl-arr-ptr (WaveMgSolver.res-pyr mg))))
+
+  ;; Run `num-vcycles` Geometric Multigrid V-Cycles (`0` heap allocations!) and return final L2 RMS residual!
+  (defn solve-vcycles! [mg sigma num-vcycles pre-smooth post-smooth]
+    (cwpde-mg-solve-pyr-c
+      @(WaveMgSolver.num-levels mg)
+      @(WaveMgSolver.dim mg)
+      @(WaveMgSolver.cell-h mg)
+      (if (> sigma 0.0) sigma 0.0)
+      @(WaveMgSolver.wall-mode mg)
+      (if (> num-vcycles 1) num-vcycles 1)
+      (if (> pre-smooth 1) pre-smooth 2)
+      (if (> post-smooth 1) post-smooth 2)
+      (cblas-int-arr-ptr (WaveMgSolver.lv-offs mg))
+      (cblas-dbl-arr-ptr (WaveMgSolver.u-pyr mg))
+      (cblas-dbl-arr-ptr (WaveMgSolver.rhs-pyr mg))
+      (cblas-dbl-arr-ptr (WaveMgSolver.res-pyr mg))
+      (cwpde-byte-arr-ptr (WaveMgSolver.sol-pyr mg))))
+
+  ;; Evaluate L2 RMS divergence of a 3D MAC face-staggered velocity field `(ux, uy, uz)` (`dim^3` each)
+  (defn eval-mac-divergence [mg ux uy uz]
+    (cwpde-mg-mac-div-c
+      (cblas-dbl-arr-ptr ux)
+      (cblas-dbl-arr-ptr uy)
+      (cblas-dbl-arr-ptr uz)
+      (cwpde-byte-arr-ptr (WaveMgSolver.sol-pyr mg))
+      @(WaveMgSolver.dim mg)
+      @(WaveMgSolver.cell-h mg)
+      @(WaveMgSolver.wall-mode mg)
+      NULL))
+
+  ;; Helmholtz-Hodge Incompressible MAC Velocity Projection around arbitrary solid obstacles:
+  ;; Solves `(-nabla^2) p = -div u*` via `num-vcycles` V-Cycles and updates `(ux, uy, uz)` in-place
+  ;; so `div u -> 0` and `u . n == 0` on all solid/wall faces! Returns post-projection L2 RMS divergence!
+  (defn project-mac-velocity! [mg ux uy uz num-vcycles]
+    (do
+      (zero-u! mg)
+      (ignore (cwpde-mg-mac-div-c
+                (cblas-dbl-arr-ptr ux)
+                (cblas-dbl-arr-ptr uy)
+                (cblas-dbl-arr-ptr uz)
+                (cwpde-byte-arr-ptr (WaveMgSolver.sol-pyr mg))
+                @(WaveMgSolver.dim mg)
+                @(WaveMgSolver.cell-h mg)
+                @(WaveMgSolver.wall-mode mg)
+                (cblas-dbl-arr-ptr (WaveMgSolver.rhs-pyr mg))))
+      (ignore (solve-vcycles! mg 0.0 num-vcycles 3 3))
+      (cwpde-mg-mac-sub-c
+        (cblas-dbl-arr-ptr ux)
+        (cblas-dbl-arr-ptr uy)
+        (cblas-dbl-arr-ptr uz)
+        (cblas-dbl-arr-ptr (WaveMgSolver.u-pyr mg))
+        (cwpde-byte-arr-ptr (WaveMgSolver.sol-pyr mg))
+        @(WaveMgSolver.dim mg)
+        @(WaveMgSolver.cell-h mg)
+        @(WaveMgSolver.wall-mode mg))
+      (eval-mac-divergence mg ux uy uz)))
+)

@@ -370,4 +370,359 @@ fn cs_main(
 }
 "
       ])))
+
+  ;; 4. `AwakeBrick64` + `1-u32` (`pack2x16float(p, v)`) In-Place Sparse Wavefront CA WGSL (`4x4x4` brick, `6^3` LDS apron)
+  ;;    - `pass_mode == 0u`: Velocity Kick (`v += dt * (c2 * L_19(p) - m2*p - duff*p^3 - damp*v)`), reads `p`, updates `hi16`!
+  ;;    - `pass_mode == 1u`: Position Drift (`p += dt * v`), updates `lo16` & writes `nav_flags[my_slot]` (`1u`=keep, `2u`=dilate)!
+  ;;    Zero early returns above any `workgroupBarrier()`.
+  (defn sparse-wave-ca-wgsl [cap-pow2]
+    (let [cap (cslab-next-pow2 (if (> cap-pow2 4) cap-pow2 4))]
+      (String.concat &[
+        (BlasWGSL.common-bitmask-wgsl)
+        (BlasWGSL.bcoord-codec-wgsl)
+        (BlasActiveWGSL.brick-indexing-wgsl 4)
+        @"
+struct WaveSparseCaUni {
+    grid_n:    u32,
+    src_ping:  u32,
+    pass_mode: u32, // 0 = in-place velocity kick, 1 = in-place position drift + wake/sleep flags
+    wall_mode: u32,
+    dom:       vec4<f32>, // x = dt, y = cell_h, z = wake_eps, w = sleep_eps
+    phys:      vec4<f32>, // x = c2, y = m2, z = duffing, w = damping
+};
+
+const CWPDE_CA_CAP:        u32 = " (Int.str cap) @"u;
+const CWPDE_CA_FOLD_BIT:   u32 = 0x80000000u;
+const CWPDE_CA_PAYLOAD30:  u32 = 0x3FFFFFFFu;
+const CWPDE_CA_SOLID_FOLD: u32 = 0x80FF0001u;
+
+@group(0) @binding(0) var<uniform> cu: WaveSparseCaUni;
+@group(0) @binding(1) var<storage, read> nav_in: array<u32>;
+@group(0) @binding(2) var<storage, read> brick_hdrs: array<u32>; // 8 * cap u32s: [occ_lo, occ_hi, sol_lo, sol_hi, ...]
+@group(0) @binding(3) var<storage, read_write> pv_pool: array<u32>; // 64 * cap u32s: pack2x16float(vec2<f32>(p, v))
+@group(0) @binding(4) var<storage, read_write> nav_flags: array<atomic<u32>>;
+
+var<workgroup> wg_ca_slots: array<u32, 27>;
+var<workgroup> smem_ca_p:   array<f32, 216>;
+var<workgroup> smem_ca_sol: array<u32, 216>;
+var<workgroup> wg_ca_flags: atomic<u32>;
+
+fn wca_act_off(mb: u32, ping: u32) -> u32 { return 16u + select(0u, mb, ping != 0u); }
+fn wca_dir_off(mb: u32) -> u32 { return 16u + 4u * mb; }
+fn wca_ap_idx(sx: u32, sy: u32, sz: u32) -> u32 { return (sz * 6u + sy) * 6u + sx; }
+
+fn wca_is_vox_solid(slot: u32, bit: u32, mb: u32) -> bool {
+    if (slot == CWPDE_CA_SOLID_FOLD) { return true; }
+    if (slot == 0u || (slot & CWPDE_CA_FOLD_BIT) != 0u || slot >= mb) { return false; }
+    let w = select(brick_hdrs[slot * 8u + 3u], brick_hdrs[slot * 8u + 2u], bit < 32u);
+    return ((w >> (bit & 31u)) & 1u) != 0u;
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn cs_main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id)        wid: vec3<u32>
+) {
+    let gn_u   = cu.grid_n;
+    let pt_dim = gn_u >> 2u;
+    let pt_i   = i32(pt_dim);
+    let mb     = CWPDE_CA_CAP;
+    let tid    = (lid.z << 4u) | (lid.y << 2u) | lid.x;
+
+    let b_pk = nav_in[wca_act_off(mb, cu.src_ping) + wid.x];
+    let bc   = cblas_unpack_bcoord(b_pk);
+    let pt_o = wca_dir_off(mb);
+
+    if (tid == 0u) {
+        atomicStore(&wg_ca_flags, 0u);
+    }
+    if (tid < 27u) {
+        let dz  = i32(tid / 9u) - 1;
+        let rem = tid % 9u;
+        let dy  = i32(rem / 3u) - 1;
+        let dx  = i32(rem % 3u) - 1;
+        let nbx = i32(bc.x) + dx;
+        let nby = i32(bc.y) + dy;
+        let nbz = i32(bc.z) + dz;
+        if (cu.wall_mode != 0u && (nbx < 0 || nbx >= pt_i || nby < 0 || nby >= pt_i || nbz < 0 || nbz >= pt_i)) {
+            wg_ca_slots[tid] = CWPDE_CA_SOLID_FOLD;
+        } else {
+            wg_ca_slots[tid] = nav_in[pt_o + cblas_pt_flat(cblas_wrap_n(nbx, pt_i), cblas_wrap_n(nby, pt_i), cblas_wrap_n(nbz, pt_i), pt_dim)];
+        }
+    }
+    workgroupBarrier();
+
+    let my_slot = wg_ca_slots[13];
+    let valid_b = (my_slot > 0u) && ((my_slot & CWPDE_CA_FOLD_BIT) == 0u) && (my_slot < mb);
+
+    if (cu.pass_mode == 0u) {
+        for (var ai = tid; ai < 216u; ai = ai + 64u) {
+            let sx  = ai % 6u;
+            let tmp = ai / 6u;
+            let sy  = tmp % 6u;
+            let sz  = tmp / 6u;
+            let ox  = select(select(0, -1, sx == 0u), 1, sx == 5u);
+            let oy  = select(select(0, -1, sy == 0u), 1, sy == 5u);
+            let oz  = select(select(0, -1, sz == 0u), 1, sz == 5u);
+            let ns  = wg_ca_slots[cblas_nb27_idx(ox, oy, oz)];
+            let lx  = u32((i32(sx) + 3) & 3);
+            let ly  = u32((i32(sy) + 3) & 3);
+            let lz  = u32((i32(sz) + 3) & 3);
+            let bit = (lz << 4u) | (ly << 2u) | lx;
+
+            var pv_x: f32 = 0.0;
+            var sol:  u32 = 0u;
+            if (ns == CWPDE_CA_SOLID_FOLD) {
+                sol = 1u;
+            } else if (ns > 0u && (ns & CWPDE_CA_FOLD_BIT) == 0u && ns < mb) {
+                if (wca_is_vox_solid(ns, bit, mb)) {
+                    sol = 1u;
+                } else {
+                    pv_x = unpack2x16float(pv_pool[(ns << 6u) | bit]).x;
+                }
+            }
+            smem_ca_p[ai]   = pv_x;
+            smem_ca_sol[ai] = sol;
+        }
+    }
+    workgroupBarrier();
+
+    if (valid_b) {
+        let vid  = (my_slot << 6u) | tid;
+        let is_s = wca_is_vox_solid(my_slot, tid, mb);
+        if (is_s) {
+            pv_pool[vid] = 0u;
+        } else if (cu.pass_mode == 0u) {
+            let sx     = lid.x + 1u;
+            let sy     = lid.y + 1u;
+            let sz     = lid.z + 1u;
+            let pv0    = unpack2x16float(pv_pool[vid]);
+            let p0     = pv0.x;
+            let v0     = pv0.y;
+            let inv_h2 = 1.0 / max(1.0e-6, cu.dom.y * cu.dom.y);
+
+            let i_xp = wca_ap_idx(sx + 1u, sy, sz); let o_xp = smem_ca_sol[i_xp] == 0u;
+            let i_xm = wca_ap_idx(sx - 1u, sy, sz); let o_xm = smem_ca_sol[i_xm] == 0u;
+            let i_yp = wca_ap_idx(sx, sy + 1u, sz); let o_yp = smem_ca_sol[i_yp] == 0u;
+            let i_ym = wca_ap_idx(sx, sy - 1u, sz); let o_ym = smem_ca_sol[i_ym] == 0u;
+            let i_zp = wca_ap_idx(sx, sy, sz + 1u); let o_zp = smem_ca_sol[i_zp] == 0u;
+            let i_zm = wca_ap_idx(sx, sy, sz - 1u); let o_zm = smem_ca_sol[i_zm] == 0u;
+
+            var f_flux: f32 = 0.0;
+            if (o_xp) { f_flux = f_flux + (smem_ca_p[i_xp] - p0); }
+            if (o_xm) { f_flux = f_flux + (smem_ca_p[i_xm] - p0); }
+            if (o_yp) { f_flux = f_flux + (smem_ca_p[i_yp] - p0); }
+            if (o_ym) { f_flux = f_flux + (smem_ca_p[i_ym] - p0); }
+            if (o_zp) { f_flux = f_flux + (smem_ca_p[i_zp] - p0); }
+            if (o_zm) { f_flux = f_flux + (smem_ca_p[i_zm] - p0); }
+
+            var e_flux: f32 = 0.0;
+            let i_pp0 = wca_ap_idx(sx + 1u, sy + 1u, sz); if (o_xp && o_yp && smem_ca_sol[i_pp0] == 0u) { e_flux = e_flux + (smem_ca_p[i_pp0] - p0); }
+            let i_pm0 = wca_ap_idx(sx + 1u, sy - 1u, sz); if (o_xp && o_ym && smem_ca_sol[i_pm0] == 0u) { e_flux = e_flux + (smem_ca_p[i_pm0] - p0); }
+            let i_mp0 = wca_ap_idx(sx - 1u, sy + 1u, sz); if (o_xm && o_yp && smem_ca_sol[i_mp0] == 0u) { e_flux = e_flux + (smem_ca_p[i_mp0] - p0); }
+            let i_mm0 = wca_ap_idx(sx - 1u, sy - 1u, sz); if (o_xm && o_ym && smem_ca_sol[i_mm0] == 0u) { e_flux = e_flux + (smem_ca_p[i_mm0] - p0); }
+            let i_p0p = wca_ap_idx(sx + 1u, sy, sz + 1u); if (o_xp && o_zp && smem_ca_sol[i_p0p] == 0u) { e_flux = e_flux + (smem_ca_p[i_p0p] - p0); }
+            let i_p0m = wca_ap_idx(sx + 1u, sy, sz - 1u); if (o_xp && o_zm && smem_ca_sol[i_p0m] == 0u) { e_flux = e_flux + (smem_ca_p[i_p0m] - p0); }
+            let i_m0p = wca_ap_idx(sx - 1u, sy, sz + 1u); if (o_xm && o_zp && smem_ca_sol[i_m0p] == 0u) { e_flux = e_flux + (smem_ca_p[i_m0p] - p0); }
+            let i_m0m = wca_ap_idx(sx - 1u, sy, sz - 1u); if (o_xm && o_zm && smem_ca_sol[i_m0m] == 0u) { e_flux = e_flux + (smem_ca_p[i_m0m] - p0); }
+            let i_0pp = wca_ap_idx(sx, sy + 1u, sz + 1u); if (o_yp && o_zp && smem_ca_sol[i_0pp] == 0u) { e_flux = e_flux + (smem_ca_p[i_0pp] - p0); }
+            let i_0pm = wca_ap_idx(sx, sy + 1u, sz - 1u); if (o_yp && o_zm && smem_ca_sol[i_0pm] == 0u) { e_flux = e_flux + (smem_ca_p[i_0pm] - p0); }
+            let i_0mp = wca_ap_idx(sx, sy - 1u, sz + 1u); if (o_ym && o_zp && smem_ca_sol[i_0mp] == 0u) { e_flux = e_flux + (smem_ca_p[i_0mp] - p0); }
+            let i_0mm = wca_ap_idx(sx, sy - 1u, sz - 1u); if (o_ym && o_zm && smem_ca_sol[i_0mm] == 0u) { e_flux = e_flux + (smem_ca_p[i_0mm] - p0); }
+
+            let lap = ((2.0 * f_flux + e_flux) * 0.16666667) * inv_h2;
+            let acc = cu.phys.x * lap - cu.phys.y * p0 - cu.phys.z * (p0 * p0 * p0) - cu.phys.w * v0;
+            let v1  = v0 + cu.dom.x * acc;
+            pv_pool[vid] = pack2x16float(vec2<f32>(p0, v1));
+        } else {
+            let pv0 = unpack2x16float(pv_pool[vid]);
+            let p1  = pv0.x + cu.dom.x * pv0.y;
+            let pk  = pack2x16float(vec2<f32>(p1, pv0.y));
+            pv_pool[vid] = pk;
+            let qv  = unpack2x16float(pk);
+            let amp = max(abs(qv.x), abs(qv.y));
+            if (amp > cu.dom.w) {
+                var flg: u32 = 1u;
+                let on_b = (lid.x == 0u) || (lid.x == 3u) || (lid.y == 0u) || (lid.y == 3u) || (lid.z == 0u) || (lid.z == 3u);
+                if (on_b && amp > cu.dom.z) { flg = 3u; }
+                atomicOr(&wg_ca_flags, flg);
+            }
+        }
+    }
+    workgroupBarrier();
+
+    if (valid_b && cu.pass_mode != 0u && tid == 0u) {
+        atomicStore(&nav_flags[my_slot], atomicLoad(&wg_ca_flags));
+    }
+}
+"
+      ])))
+
+  ;; 5. Unified 3D Geometric Multigrid V-Cycle Compute Shader (`stage = 0..3`):
+  ;;    - `stage == 0u / 1u`: Red / Black Gauss-Seidel Smoother with Solid Neumann Obstacles
+  ;;    - `stage == 2u`     : Residual + `2x2x2` Open-Cell Average Restriction (`fine -> coarse`)
+  ;;    - `stage == 3u`     : Cell-Centered `3:1` Trilinear Prolongation (`coarse -> fine`)
+  (defn multigrid-vcycle-wgsl []
+    (String.copy "
+struct WaveMgGpuUni {
+    dims:   vec4<u32>, // x = fine_n, y = coarse_n, z = stage (0=Red, 1=Black, 2=Restrict, 3=Prolong), w = wall_mode
+    offs:   vec4<u32>, // x = fine_off, y = coarse_off, z = 0, w = 0
+    coeffs: vec4<f32>, // x = fine_h, y = sigma, z = omega, w = 0
+};
+
+@group(0) @binding(0) var<uniform> mgu: WaveMgGpuUni;
+@group(0) @binding(1) var<storage, read_write> u_pyr: array<f32>;
+@group(0) @binding(2) var<storage, read_write> rhs_pyr: array<f32>;
+@group(0) @binding(3) var<storage, read> sol_pyr: array<u32>; // 1 byte packed per u32 or 0/1 u32 flag per cell
+
+fn wmg_idx(x: i32, y: i32, z: i32, n: i32) -> u32 {
+    return u32((z * n + y) * n + x);
+}
+
+fn wmg_wrap(c: i32, n: i32) -> i32 {
+    let r = c % n;
+    return select(r, r + n, r < 0);
+}
+
+fn wmg_nb(base_off: u32, n: i32, wm: u32, nx: i32, ny: i32, nz: i32, k_io: ptr<function, f32>, s_io: ptr<function, f32>) {
+    if (nx < 0 || nx >= n || ny < 0 || ny >= n || nz < 0 || nz >= n) {
+        if (wm == 0u) {
+            let ni = base_off + wmg_idx(wmg_wrap(nx, n), wmg_wrap(ny, n), wmg_wrap(nz, n), n);
+            if (sol_pyr[ni] == 0u) {
+                *k_io = *k_io + 1.0;
+                *s_io = *s_io + u_pyr[ni];
+            }
+        } else if (wm == 2u) {
+            *k_io = *k_io + 1.0;
+        }
+        return;
+    }
+    let ni = base_off + wmg_idx(nx, ny, nz, n);
+    if (sol_pyr[ni] == 0u) {
+        *k_io = *k_io + 1.0;
+        *s_io = *s_io + u_pyr[ni];
+    }
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let fn_i  = i32(mgu.dims.x);
+    let cn_i  = i32(mgu.dims.y);
+    let stage = mgu.dims.z;
+    let wm    = mgu.dims.w;
+    let f_off = mgu.offs.x;
+    let c_off = mgu.offs.y;
+    let fh    = max(mgu.coeffs.x, 1.0e-5);
+    let inv_h2 = 1.0 / (fh * fh);
+    let sig   = mgu.coeffs.y;
+    let omega = mgu.coeffs.z;
+
+    if (stage <= 1u) {
+        let x = i32(gid.x);
+        let y = i32(gid.y);
+        let z = i32(gid.z);
+        if (x >= fn_i || y >= fn_i || z >= fn_i) { return; }
+        if (u32((x + y + z) & 1) != stage) { return; }
+        let fi = f_off + wmg_idx(x, y, z, fn_i);
+        if (sol_pyr[fi] != 0u) {
+            u_pyr[fi] = 0.0;
+            return;
+        }
+        var k_open: f32 = 0.0;
+        var nb_sum: f32 = 0.0;
+        wmg_nb(f_off, fn_i, wm, x + 1, y, z, &k_open, &nb_sum);
+        wmg_nb(f_off, fn_i, wm, x - 1, y, z, &k_open, &nb_sum);
+        wmg_nb(f_off, fn_i, wm, x, y + 1, z, &k_open, &nb_sum);
+        wmg_nb(f_off, fn_i, wm, x, y - 1, z, &k_open, &nb_sum);
+        wmg_nb(f_off, fn_i, wm, x, y, z + 1, &k_open, &nb_sum);
+        wmg_nb(f_off, fn_i, wm, x, y, z - 1, &k_open, &nb_sum);
+        let diag = k_open * inv_h2 + sig;
+        if (diag > 1.0e-12) {
+            let u_gs  = (rhs_pyr[fi] + nb_sum * inv_h2) / diag;
+            u_pyr[fi] = (1.0 - omega) * u_pyr[fi] + omega * u_gs;
+        }
+        return;
+    }
+
+    if (stage == 2u) {
+        let cx = i32(gid.x);
+        let cy = i32(gid.y);
+        let cz = i32(gid.z);
+        if (cx >= cn_i || cy >= cn_i || cz >= cn_i) { return; }
+        let ci = c_off + wmg_idx(cx, cy, cz, cn_i);
+        if (sol_pyr[ci] != 0u) {
+            rhs_pyr[ci] = 0.0;
+            u_pyr[ci]   = 0.0;
+            return;
+        }
+        var r_acc: f32 = 0.0;
+        var cnt:   f32 = 0.0;
+        for (var dz: i32 = 0; dz < 2; dz = dz + 1) {
+            for (var dy: i32 = 0; dy < 2; dy = dy + 1) {
+                for (var dx: i32 = 0; dx < 2; dx = dx + 1) {
+                    let fx = cx * 2 + dx;
+                    let fy = cy * 2 + dy;
+                    let fz = cz * 2 + dz;
+                    let fi = f_off + wmg_idx(fx, fy, fz, fn_i);
+                    if (sol_pyr[fi] == 0u) {
+                        var k_o: f32 = 0.0;
+                        var n_s: f32 = 0.0;
+                        wmg_nb(f_off, fn_i, wm, fx + 1, fy, fz, &k_o, &n_s);
+                        wmg_nb(f_off, fn_i, wm, fx - 1, fy, fz, &k_o, &n_s);
+                        wmg_nb(f_off, fn_i, wm, fx, fy + 1, fz, &k_o, &n_s);
+                        wmg_nb(f_off, fn_i, wm, fx, fy - 1, fz, &k_o, &n_s);
+                        wmg_nb(f_off, fn_i, wm, fx, fy, fz + 1, &k_o, &n_s);
+                        wmg_nb(f_off, fn_i, wm, fx, fy, fz - 1, &k_o, &n_s);
+                        let au = (k_o * u_pyr[fi] - n_s) * inv_h2 + sig * u_pyr[fi];
+                        r_acc  = r_acc + (rhs_pyr[fi] - au);
+                        cnt    = cnt + 1.0;
+                    }
+                }
+            }
+        }
+        rhs_pyr[ci] = select(0.0, r_acc / cnt, cnt > 0.0);
+        u_pyr[ci]   = 0.0;
+        return;
+    }
+
+    // stage == 3u: Trilinear 3:1 prolongation `coarse -> fine`
+    let fx = i32(gid.x);
+    let fy = i32(gid.y);
+    let fz = i32(gid.z);
+    if (fx >= fn_i || fy >= fn_i || fz >= fn_i) { return; }
+    let fi = f_off + wmg_idx(fx, fy, fz, fn_i);
+    if (sol_pyr[fi] != 0u) { return; }
+    let cx0 = fx >> 1; let sx = select(-1, 1, (fx & 1) != 0);
+    let cy0 = fy >> 1; let sy = select(-1, 1, (fy & 1) != 0);
+    let cz0 = fz >> 1; let sz = select(-1, 1, (fz & 1) != 0);
+    var e_acc: f32 = 0.0;
+    var w_sum: f32 = 0.0;
+    for (var kz: i32 = 0; kz < 2; kz = kz + 1) {
+        let cz = cz0 + kz * sz;
+        let wz = select(0.75, 0.25, kz == 1);
+        for (var ky: i32 = 0; ky < 2; ky = ky + 1) {
+            let cy  = cy0 + ky * sy;
+            let wyz = wz * select(0.75, 0.25, ky == 1);
+            for (var kx: i32 = 0; kx < 2; kx = kx + 1) {
+                let cx = cx0 + kx * sx;
+                let w  = wyz * select(0.75, 0.25, kx == 1);
+                if (cx < 0 || cx >= cn_i || cy < 0 || cy >= cn_i || cz < 0 || cz >= cn_i) {
+                    if (wm == 0u) {
+                        let ci = c_off + wmg_idx(wmg_wrap(cx, cn_i), wmg_wrap(cy, cn_i), wmg_wrap(cz, cn_i), cn_i);
+                        if (sol_pyr[ci] == 0u) { e_acc = e_acc + w * u_pyr[ci]; w_sum = w_sum + w; }
+                    } else if (wm == 2u) {
+                        w_sum = w_sum + w;
+                    }
+                } else {
+                    let ci = c_off + wmg_idx(cx, cy, cz, cn_i);
+                    if (sol_pyr[ci] == 0u) { e_acc = e_acc + w * u_pyr[ci]; w_sum = w_sum + w; }
+                }
+            }
+        }
+    }
+    if (w_sum > 1.0e-6) {
+        u_pyr[fi] = u_pyr[fi] + e_acc / w_sum;
+    }
+}
+"))
 )

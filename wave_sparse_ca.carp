@@ -1,0 +1,478 @@
+;; =============================================================================
+;; carp-wave-pde / wave_sparse_ca.carp
+;; `AwakeBrick64` + `1-u32` (`pack2x16float(p, v)`) Sparse Wavefront CA Solver
+;;
+;; Stores 3D wave pressure `p` (`lo16` IEEE f16) and wave velocity `v` (`hi16` IEEE f16)
+;; in ONE `32-bit` `Uint32` per voxel (`4 bytes/voxel` = 18x smaller than dense `WavePdeGrid`,
+;; `0 bytes/voxel` in quiescent space!) inside a `PyramidBlas64`:
+;;   - `FOLD_BIT | CWPDE_SOLID_PAYLOAD` encodes 100%-solid `4x4x4` walls in `0` `RingPool` slots!
+;;   - Partial cut-wall bricks use `PyramidBlas64`'s `u64` `solid` header mask (`0.0` leakage!).
+;;   - Two-pass in-place symplectic leapfrog (`kick-v!` -> `drift-p!`) needs ZERO ping-pong pool!
+;;   - Automatic 18-neighbor frontier halo dilation wakes bricks ahead of expanding shockwaves,
+;;     while quiescent bricks behind the wavefront sleep & recycle their `RingPool` slots!
+;; =============================================================================
+
+(use Double)
+
+(deftemplate cwpde-pack-pv16-c (Fn [Double Double] Uint32)
+  "uint32_t $NAME(double p, double v)" "$DECL { return cwpde_pack_pv16(p, v); }")
+
+(deftemplate cwpde-unpack-p16-c (Fn [Uint32] Double)
+  "double $NAME(uint32_t w)" "$DECL { double p, v; cwpde_unpack_pv16(w, &p, &v); return p; }")
+
+(deftemplate cwpde-unpack-v16-c (Fn [Uint32] Double)
+  "double $NAME(uint32_t w)" "$DECL { double p, v; cwpde_unpack_pv16(w, &p, &v); return v; }")
+
+(deftemplate cwpde-solid-payload-c (Fn [] Uint32)
+  "uint32_t $NAME()" "$DECL { return CWPDE_SOLID_PAYLOAD; }")
+
+(deftemplate cwpde-sparse-kick-c (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int
+                                      (Ptr Int) Int Double Double Double Double Double Double] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, uint32_t* pw, int bd, int wm,
+              int* act, int na, double h, double dt, double c2, double m2, double duff, double damp)"
+  "$DECL { cwpde_sparse_kick_v_c(dir, hdr, pw, bd, wm, act, na, h, dt, c2, m2, duff, damp); }")
+
+(deftemplate cwpde-sparse-drift-c (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32)
+                                       (Ptr Int) Int Double Double (Ptr Int) (Ptr Double)] ())
+  "void $NAME(uint32_t* dir, uint32_t* hdr, uint32_t* pw,
+              int* act, int na, double dt, double weps, int* odil, double* opeaks)"
+  "$DECL { cwpde_sparse_drift_p_c(dir, hdr, pw, act, na, dt, weps, odil, opeaks); }")
+
+(deftemplate cwpde-sparse-energy-c (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int Int
+                                        (Ptr Int) Int Double Double Double Double] Double)
+  "double $NAME(uint32_t* dir, uint32_t* hdr, uint32_t* pw, int bd, int wm,
+                int* act, int na, double h, double c2, double m2, double duff)"
+  "$DECL { return cwpde_sparse_energy_c(dir, hdr, pw, bd, wm, act, na, h, c2, m2, duff); }")
+
+(deftype WaveSparseGrid [
+  blas       PyramidBlas64
+  cell-h     Double
+  wall-mode  Int    ;; `0` = periodic wrap, `1` = closed zero-flux reflecting cavity walls
+  wake-eps   Double ;; Border amplitude threshold to dilate frontier halo bricks (e.g. `0.0005`)
+  sleep-eps  Double ;; Brick peak threshold below which quiescent bricks sleep/free (e.g. `0.00015`)
+  woken-mark (Array Int) ;; Reusable `bdim^3` generation stamp for O(1) dilation hysteresis (`0` per-step allocs!)
+  step-gen   Int
+])
+
+(defmodule WaveSparseCA
+  (defn- u32-z [] (Uint32.from-long 0l))
+  (defn- u32-f [] (Uint32.from-long 4294967295l))
+
+  ;; Create a sparse `AwakeBrick64` + `1-u32` (`pack2x16float(p, v)`) 3D Wave CA volume!
+  ;; (`ring-pool` must have `slot-words == 64` = `1` `u32` per cell in `4x4x4` brick.)
+  (defn new [ring-pool requested-dim cell-h wall-mode wake-eps sleep-eps]
+    (let [pb  (PyramidBlas64.new ring-pool requested-dim 1)
+          bd  @(PyramidBlas64.bdim &pb)
+          nb  (* (* bd bd) bd)
+          h   (if (> cell-h 0.0001) cell-h 1.0)
+          wm  (if (> wall-mode 0) 1 0)
+          we  (if (> wake-eps 0.00001) wake-eps 0.0005)
+          se  (if (and (> sleep-eps 0.0) (< sleep-eps we)) sleep-eps (* 0.35 we))
+          mrk (Array.replicate nb &0)]
+      (WaveSparseGrid.init pb h wm we se mrk 1)))
+
+  (defn clear! [ca ring-pool]
+    (do
+      (PyramidBlas64.clear! (WaveSparseGrid.blas ca) ring-pool)
+      (let [mrk (WaveSparseGrid.woken-mark ca)
+            n   (Array.length mrk)]
+        (for [i 0 n] (Array.aset! mrk i 0)))
+      (WaveSparseGrid.set-step-gen! ca 1)))
+
+  (defn active-brick-count [ca]
+    (PyramidBlas64.awake-brick-count (WaveSparseGrid.blas ca)))
+
+  (defn folded-solid-brick-count [ca]
+    (PyramidBlas64.folded-brick-count (WaveSparseGrid.blas ca)))
+
+  ;; Wake brick `(bx, by, bz)` if in-bounds (or wrapped in periodic mode) and not a 100%-solid `FOLD_BIT` brick!
+  (defn- wake-brick-at! [ca ring-pool bx-raw by-raw bz-raw stamp-gen]
+    (let [blas (WaveSparseGrid.blas ca)
+          bd   @(PyramidBlas64.bdim blas)
+          wm   @(WaveSparseGrid.wall-mode ca)]
+      (when (or (= wm 0)
+                (and (>= bx-raw 0) (and (< bx-raw bd)
+                (and (>= by-raw 0) (and (< by-raw bd)
+                (and (>= bz-raw 0) (< bz-raw bd)))))))
+        (let [bx (if (= wm 0) (Int.mod (+ (Int.mod bx-raw bd) bd) bd) bx-raw)
+              by (if (= wm 0) (Int.mod (+ (Int.mod by-raw bd) bd) bd) by-raw)
+              bz (if (= wm 0) (Int.mod (+ (Int.mod bz-raw bd) bd) bd) bz-raw)
+              bi (PyramidBlas64.brick-index blas bx by bz)
+              sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+          ;; Skip 100%-solid `FOLD_BIT` wall bricks (`0` RingPool slots needed!)
+          (when (not (and (cblas-fold? sl) (Uint32.= (cblas-payload30 sl) (cwpde-solid-payload-c))))
+            (let [pid (PyramidBlas64.ensure-unfolded-brick! blas ring-pool bx by bz false)]
+              (when (> pid 0)
+                (let [hb  (* pid 8)
+                      hdr (PyramidBlas64.headers blas)
+                      slo @(Array.unsafe-nth hdr (+ hb 2))
+                      shi @(Array.unsafe-nth hdr (+ hb 3))
+                      ff  (u32-f)]
+                  ;; Only wake if at least 1 of the 64 voxels in the brick is non-solid!
+                  (when (not (and (Uint32.= slo ff) (Uint32.= shi ff)))
+                    (do
+                      (Array.aset! hdr (+ hb 4) (Uint32.bit-not slo))
+                      (Array.aset! hdr (+ hb 5) (Uint32.bit-not shi))
+                      (Array.aset! (WaveSparseGrid.woken-mark ca) bi stamp-gen)))))))))))
+
+  ;; Put a quiescent unfolded brick `(bx, by, bz)` to sleep:
+  ;;   - If `solid == 0`: zeroes `occ` & `awake` and recycles its `RingPool` slot (`dir[bi] = 0`)!
+  ;;   - If `solid != 0`: preserves `solid` obstacle mask (`occ = solid`), zeroes open fluid `(p, v)` & `awake = 0`!
+  (defn- sleep-or-free-brick! [ca ring-pool bi]
+    (let [blas (WaveSparseGrid.blas ca)
+          bd   @(PyramidBlas64.bdim blas)
+          bd2  (* bd bd)
+          bz   (/ bi bd2)
+          rem  (- bi (* bz bd2))
+          by   (/ rem bd)
+          bx   (- rem (* by bd))
+          sl   @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
+          z    (u32-z)]
+      (when (and (not (Uint32.= sl z)) (not (cblas-fold? sl)))
+        (let [pid (cblas-payload-int sl)
+              hb  (* pid 8)
+              hdr (PyramidBlas64.headers blas)
+              slo @(Array.unsafe-nth hdr (+ hb 2))
+              shi @(Array.unsafe-nth hdr (+ hb 3))]
+          (if (and (Uint32.= slo z) (Uint32.= shi z))
+            (do
+              (Array.aset! hdr (+ hb 0) z)
+              (Array.aset! hdr (+ hb 1) z)
+              (Array.aset! hdr (+ hb 4) z)
+              (Array.aset! hdr (+ hb 5) z)
+              (ignore (PyramidBlas64.try-fold-or-free-brick! blas ring-pool bx by bz)))
+            (do
+              (for [bit 0 64]
+                (when (not (cblas-bit? slo shi bit))
+                  (RingPool.write-word! ring-pool pid bit z)))
+              (Array.aset! hdr (+ hb 0) slo)
+              (Array.aset! hdr (+ hb 1) shi)
+              (Array.aset! hdr (+ hb 4) z)
+              (Array.aset! hdr (+ hb 5) z)))))))
+
+  ;; Stamp a solid impermeable slab wall `[lo-pos .. hi-pos]` along `axis` (`0=X, 1=Y, 2=Z`)!
+  ;; Entirely solid `4x4x4` bricks fold inline into `FOLD_BIT | CWPDE_SOLID_PAYLOAD` (`0` `RingPool` slots!).
+  (defn add-solid-slab! [ca ring-pool axis lo-pos hi-pos]
+    (let [blas (WaveSparseGrid.blas ca)
+          bd   @(PyramidBlas64.bdim blas)
+          h    @(WaveSparseGrid.cell-h ca)
+          spay (cwpde-solid-payload-c)
+          ff   (u32-f)
+          z    (u32-z)]
+      (for [bz 0 bd]
+        (for [by 0 bd]
+          (for [bx 0 bd]
+            (let [bc  (if (= axis 0) bx (if (= axis 1) by bz))
+                  p0  (* (+ (Double.from-int (* bc 4)) 0.5) h)
+                  p3  (* (+ (Double.from-int (+ (* bc 4) 3)) 0.5) h)]
+              (when (and (<= p0 hi-pos) (>= p3 lo-pos))
+                (if (and (>= p0 lo-pos) (<= p3 hi-pos))
+                  ;; All 64 voxels inside `[lo-pos .. hi-pos]` -> `O(1)` `FOLD_BIT` solid brick (`0` pool slots!)
+                  (PyramidBlas64.set-folded-brick! blas ring-pool bx by bz spay)
+                  ;; Partial cut-slab brick -> mark individual solid voxel bits (staying asleep!)
+                  (let [pid (PyramidBlas64.ensure-unfolded-brick! blas ring-pool bx by bz true)]
+                    (when (> pid 0)
+                      (let [hb  (* pid 8)
+                            hdr (PyramidBlas64.headers blas)]
+                        (do
+                          (for [lz 0 4]
+                            (for [ly 0 4]
+                              (for [lx 0 4]
+                                (let [vx (+ (* bx 4) lx) vy (+ (* by 4) ly) vz (+ (* bz 4) lz)
+                                      vc (if (= axis 0) vx (if (= axis 1) vy vz))
+                                      pv (* (+ (Double.from-int vc) 0.5) h)]
+                                  (when (and (>= pv lo-pos) (<= pv hi-pos))
+                                    (let [bit (PyramidBlas64.local-bit lx ly lz)
+                                          olo @(Array.unsafe-nth hdr (+ hb 0))
+                                          ohi @(Array.unsafe-nth hdr (+ hb 1))
+                                          slo @(Array.unsafe-nth hdr (+ hb 2))
+                                          shi @(Array.unsafe-nth hdr (+ hb 3))
+                                          alo @(Array.unsafe-nth hdr (+ hb 4))
+                                          ahi @(Array.unsafe-nth hdr (+ hb 5))]
+                                      (do
+                                        (RingPool.write-word! ring-pool pid bit z)
+                                        (Array.aset! hdr (+ hb 0) (cblas-set-lo olo bit))
+                                        (Array.aset! hdr (+ hb 1) (cblas-set-hi ohi bit))
+                                        (Array.aset! hdr (+ hb 2) (cblas-set-lo slo bit))
+                                        (Array.aset! hdr (+ hb 3) (cblas-set-hi shi bit))
+                                        (Array.aset! hdr (+ hb 4) (cblas-clr-lo alo bit))
+                                        (Array.aset! hdr (+ hb 5) (cblas-clr-hi ahi bit)))))))))
+                          ;; Fold automatically if all 64 bits ended up solid!
+                          (when (and (Uint32.= @(Array.unsafe-nth hdr (+ hb 2)) ff)
+                                     (Uint32.= @(Array.unsafe-nth hdr (+ hb 3)) ff))
+                            (PyramidBlas64.set-folded-brick! blas ring-pool bx by bz spay))))))))))))))
+
+  ;; Stamp a solid spherical obstacle centered at `(cx, cy, cz)` with `radius`!
+  ;; Deep interior `4x4x4` bricks fold inline into `FOLD_BIT | CWPDE_SOLID_PAYLOAD` (`0` `RingPool` slots!).
+  (defn add-solid-sphere! [ca ring-pool cx cy cz radius]
+    (let [blas  (WaveSparseGrid.blas ca)
+          bd    @(PyramidBlas64.bdim blas)
+          h     @(WaveSparseGrid.cell-h ca)
+          r-brk (* 3.464101615 h)
+          spay  (cwpde-solid-payload-c)
+          ff    (u32-f)
+          z     (u32-z)]
+      (for [bz 0 bd]
+        (for [by 0 bd]
+          (for [bx 0 bd]
+            (let [bxc (* (+ (Double.from-int (* bx 4)) 2.0) h)
+                  byc (* (+ (Double.from-int (* by 4)) 2.0) h)
+                  bzc (* (+ (Double.from-int (* bz 4)) 2.0) h)
+                  dx  (- bxc cx) dy (- byc cy) dz (- bzc cz)
+                  db  (- (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz)))) radius)]
+              (when (<= db r-brk)
+                (if (< db (- 0.0 r-brk))
+                  (PyramidBlas64.set-folded-brick! blas ring-pool bx by bz spay)
+                  (let [pid (PyramidBlas64.ensure-unfolded-brick! blas ring-pool bx by bz true)]
+                    (when (> pid 0)
+                      (let [hb  (* pid 8)
+                            hdr (PyramidBlas64.headers blas)]
+                        (do
+                          (for [lz 0 4]
+                            (for [ly 0 4]
+                              (for [lx 0 4]
+                                (let [px (* (+ (Double.from-int (+ (* bx 4) lx)) 0.5) h)
+                                      py (* (+ (Double.from-int (+ (* by 4) ly)) 0.5) h)
+                                      pz (* (+ (Double.from-int (+ (* bz 4) lz)) 0.5) h)
+                                       vx (- px cx) vy (- py cy) vz (- pz cz)]
+                                  (when (<= (+ (* vx vx) (+ (* vy vy) (* vz vz))) (* radius radius))
+                                    (let [bit (PyramidBlas64.local-bit lx ly lz)
+                                          olo @(Array.unsafe-nth hdr (+ hb 0))
+                                          ohi @(Array.unsafe-nth hdr (+ hb 1))
+                                          slo @(Array.unsafe-nth hdr (+ hb 2))
+                                          shi @(Array.unsafe-nth hdr (+ hb 3))
+                                          alo @(Array.unsafe-nth hdr (+ hb 4))
+                                          ahi @(Array.unsafe-nth hdr (+ hb 5))]
+                                      (do
+                                        (RingPool.write-word! ring-pool pid bit z)
+                                        (Array.aset! hdr (+ hb 0) (cblas-set-lo olo bit))
+                                        (Array.aset! hdr (+ hb 1) (cblas-set-hi ohi bit))
+                                        (Array.aset! hdr (+ hb 2) (cblas-set-lo slo bit))
+                                        (Array.aset! hdr (+ hb 3) (cblas-set-hi shi bit))
+                                        (Array.aset! hdr (+ hb 4) (cblas-clr-lo alo bit))
+                                        (Array.aset! hdr (+ hb 5) (cblas-clr-hi ahi bit)))))))))
+                          (when (and (Uint32.= @(Array.unsafe-nth hdr (+ hb 2)) ff)
+                                     (Uint32.= @(Array.unsafe-nth hdr (+ hb 3)) ff))
+                            (PyramidBlas64.set-folded-brick! blas ring-pool bx by bz spay))))))))))))))
+
+  ;; Read pressure `p` or velocity `v` at voxel `(vx, vy, vz)` (`0.0` in sleeping/solid cells)
+  (defn get-p [ca ring-pool vx vy vz]
+    (let [blas (WaveSparseGrid.blas ca)
+          dm   @(PyramidBlas64.dim blas)]
+      (if (or (< vx 0) (or (< vy 0) (or (< vz 0) (or (>= vx dm) (or (>= vy dm) (>= vz dm))))))
+        0.0
+        (let [bx (/ vx 4) by (/ vy 4) bz (/ vz 4)
+              bi (PyramidBlas64.brick-index blas bx by bz)
+              sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+          (if (or (Uint32.= sl (u32-z)) (cblas-fold? sl))
+            0.0
+            (let [pid (cblas-payload-int sl)
+                  bit (PyramidBlas64.local-bit vx vy vz)
+                  hb  (* pid 8)
+                  hdr (PyramidBlas64.headers blas)
+                  slo @(Array.unsafe-nth hdr (+ hb 2))
+                  shi @(Array.unsafe-nth hdr (+ hb 3))]
+              (if (cblas-bit? slo shi bit)
+                0.0
+                (cwpde-unpack-p16-c (RingPool.read-word ring-pool pid bit)))))))))
+
+  (defn get-v [ca ring-pool vx vy vz]
+    (let [blas (WaveSparseGrid.blas ca)
+          dm   @(PyramidBlas64.dim blas)]
+      (if (or (< vx 0) (or (< vy 0) (or (< vz 0) (or (>= vx dm) (or (>= vy dm) (>= vz dm))))))
+        0.0
+        (let [bx (/ vx 4) by (/ vy 4) bz (/ vz 4)
+              bi (PyramidBlas64.brick-index blas bx by bz)
+              sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+          (if (or (Uint32.= sl (u32-z)) (cblas-fold? sl))
+            0.0
+            (let [pid (cblas-payload-int sl)
+                  bit (PyramidBlas64.local-bit vx vy vz)
+                  hb  (* pid 8)
+                  hdr (PyramidBlas64.headers blas)
+                  slo @(Array.unsafe-nth hdr (+ hb 2))
+                  shi @(Array.unsafe-nth hdr (+ hb 3))]
+              (if (cblas-bit? slo shi bit)
+                0.0
+                (cwpde-unpack-v16-c (RingPool.read-word ring-pool pid bit)))))))))
+
+  ;; Seed a localized 3D Gaussian blast/acoustic pulse `(cx, cy, cz, sigma, amp)`!
+  ;; Wakes ONLY bricks within `4 * sigma` + their 1-brick frontier halo (`0` untouched far bricks allocated!).
+  (defn seed-gaussian-pulse! [ca ring-pool cx cy cz sigma amp]
+    (let [blas   (WaveSparseGrid.blas ca)
+          dm     @(PyramidBlas64.dim blas)
+          bd     @(PyramidBlas64.bdim blas)
+          h      @(WaveSparseGrid.cell-h ca)
+          weps   @(WaveSparseGrid.wake-eps ca)
+          rad    (* 4.2 (if (> sigma 0.01) sigma 0.5))
+          inv2s  (/ -0.5 (* sigma sigma))
+          min-vx (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (/ (- cx rad) h))))
+          max-vx (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (/ (+ cx rad) h))))
+          min-vy (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (/ (- cy rad) h))))
+          max-vy (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (/ (+ cy rad) h))))
+          min-vz (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (/ (- cz rad) h))))
+          max-vz (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (/ (+ cz rad) h))))
+          gen    @(WaveSparseGrid.step-gen ca)]
+      (do
+        (for [vz min-vz (+ max-vz 1)]
+          (for [vy min-vy (+ max-vy 1)]
+            (for [vx min-vx (+ max-vx 1)]
+              (let [px (* (+ (Double.from-int vx) 0.5) h)
+                    py (* (+ (Double.from-int vy) 0.5) h)
+                    pz (* (+ (Double.from-int vz) 0.5) h)
+                    dx (- px cx) dy (- py cy) dz (- pz cz)
+                    dp (* amp (Double.exp (* inv2s (+ (* dx dx) (+ (* dy dy) (* dz dz))))))]
+                (when (> (Double.abs dp) weps)
+                  (let [bx (/ vx 4) by (/ vy 4) bz (/ vz 4)
+                        bi (PyramidBlas64.brick-index blas bx by bz)
+                        sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+                    (when (not (and (cblas-fold? sl) (Uint32.= (cblas-payload30 sl) (cwpde-solid-payload-c))))
+                      (do
+                        ;; Wake center brick + 18 face/edge frontier halo bricks
+                        (for [dzb -1 2]
+                          (for [dyb -1 2]
+                            (for [dxb -1 2]
+                              (let [ax (if (< dxb 0) (- 0 dxb) dxb)
+                                    ay (if (< dyb 0) (- 0 dyb) dyb)
+                                    az (if (< dzb 0) (- 0 dzb) dzb)]
+                                (when (<= (+ ax (+ ay az)) 2)
+                                  (wake-brick-at! ca ring-pool (+ bx dxb) (+ by dyb) (+ bz dzb) gen))))))
+                        (let [nsl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+                          (when (and (not (Uint32.= nsl (u32-z))) (not (cblas-fold? nsl)))
+                            (let [pid (cblas-payload-int nsl)
+                                  bit (PyramidBlas64.local-bit vx vy vz)
+                                  hb  (* pid 8)
+                                  hdr (PyramidBlas64.headers blas)
+                                  slo @(Array.unsafe-nth hdr (+ hb 2))
+                                  shi @(Array.unsafe-nth hdr (+ hb 3))]
+                              (when (not (cblas-bit? slo shi bit))
+                                (let [old-w (RingPool.read-word ring-pool pid bit)
+                                      old-p (cwpde-unpack-p16-c old-w)
+                                      old-v (cwpde-unpack-v16-c old-w)
+                                      new-w (cwpde-pack-pv16-c (+ old-p dp) old-v)
+                                      olo   @(Array.unsafe-nth hdr (+ hb 0))
+                                      ohi   @(Array.unsafe-nth hdr (+ hb 1))]
+                                  (do
+                                    (RingPool.write-word! ring-pool pid bit new-w)
+                                    (Array.aset! hdr (+ hb 0) (cblas-set-lo olo bit))
+                                    (Array.aset! hdr (+ hb 1) (cblas-set-hi ohi bit))))))))))))))))
+        (ignore bd))))
+
+  ;; Advance `substeps` of size `dt` across ONLY the active `AwakeBrick64` bricks!
+  ;; Automatically dilates frontier halo bricks ahead of the wavefront and recycles quiescent bricks behind it!
+  (defn step! [ca ring-pool c2 m2 duffing damping dt substeps]
+    (let [blas  (WaveSparseGrid.blas ca)
+          bd    @(PyramidBlas64.bdim blas)
+          bd2   (* bd bd)
+          wm    @(WaveSparseGrid.wall-mode ca)
+          h     @(WaveSparseGrid.cell-h ca)
+          weps  @(WaveSparseGrid.wake-eps ca)
+          seps  @(WaveSparseGrid.sleep-eps ca)
+          steps (if (> substeps 1) substeps 1)]
+      (for [s 0 steps]
+        (let [act (PyramidBlas64.compact-active-bricks blas)
+              na  (Array.length &act)]
+          (when (> na 0)
+            (let [dil   (Array.replicate na &0)
+                  peaks (Array.replicate na &0.0)
+                  gen   (+ @(WaveSparseGrid.step-gen ca) 1)]
+              (do
+                (WaveSparseGrid.set-step-gen! ca gen)
+                ;; Pass A: In-place velocity kick (`lo16` = p frozen across all bricks!)
+                (cwpde-sparse-kick-c
+                  (cslab-arr-ptr (PyramidBlas64.dir blas))
+                  (cslab-arr-ptr (PyramidBlas64.headers blas))
+                  (RingPool.raw-ptr ring-pool)
+                  bd wm
+                  (cblas-int-arr-ptr &act) na
+                  h dt c2 m2 duffing damping)
+
+                ;; Pass B: In-place position drift + 27-bit border dilation masks + peak amplitudes
+                (cwpde-sparse-drift-c
+                  (cslab-arr-ptr (PyramidBlas64.dir blas))
+                  (cslab-arr-ptr (PyramidBlas64.headers blas))
+                  (RingPool.raw-ptr ring-pool)
+                  (cblas-int-arr-ptr &act) na
+                  dt weps
+                  (cblas-int-arr-ptr &dil)
+                  (cblas-dbl-arr-ptr &peaks))
+
+                ;; Pass C: Frontier Halo Dilation (wake face+edge neighbors of active border bricks!)
+                (for [k 0 na]
+                  (let [dm27 @(Array.unsafe-nth &dil k)]
+                    (when (not (= dm27 0))
+                      (let [bi  @(Array.unsafe-nth &act k)
+                            bz  (/ bi bd2)
+                            rem (- bi (* bz bd2))
+                            by  (/ rem bd)
+                            bx  (- rem (* by bd))]
+                        (do
+                          (Array.aset! (WaveSparseGrid.woken-mark ca) bi gen)
+                          (for [dz -1 2]
+                            (for [dy -1 2]
+                              (for [dx -1 2]
+                                (let [bit (+ (* (+ dz 1) 9) (+ (* (+ dy 1) 3) (+ dx 1)))]
+                                  (when (not (= (Int.bit-and dm27 (Int.bit-shift-left 1 bit)) 0))
+                                    (wake-brick-at! ca ring-pool (+ bx dx) (+ by dy) (+ bz dz) gen)))))))))))
+
+                ;; Pass D: Quiescent Brick Hysteresis Sleep / RingPool GC!
+                (for [k 0 na]
+                  (let [bi @(Array.unsafe-nth &act k)
+                        pk @(Array.unsafe-nth &peaks k)]
+                    (when (and (<= pk seps)
+                               (not (= @(Array.unsafe-nth (WaveSparseGrid.woken-mark ca) bi) gen)))
+                      (sleep-or-free-brick! ca ring-pool bi)))))))))))
+
+  ;; Discrete 19-Point Hamiltonian Wave Energy summed strictly over active `AwakeBrick64` bricks (`O(N_active)`)!
+  (defn hamiltonian-energy [ca ring-pool c2 m2 duffing]
+    (let [blas (WaveSparseGrid.blas ca)
+          act  (PyramidBlas64.compact-active-bricks blas)
+          na   (Array.length &act)]
+      (if (<= na 0)
+        0.0
+        (cwpde-sparse-energy-c
+          (cslab-arr-ptr (PyramidBlas64.dir blas))
+          (cslab-arr-ptr (PyramidBlas64.headers blas))
+          (RingPool.raw-ptr ring-pool)
+          @(PyramidBlas64.bdim blas)
+          @(WaveSparseGrid.wall-mode ca)
+          (cblas-int-arr-ptr &act) na
+          @(WaveSparseGrid.cell-h ca)
+          c2 m2 duffing))))
+
+  ;; Max `|p|` inside voxel X-slab `[x-lo .. x-hi)` (scans only unfolded active/cut bricks in `[x-lo/4 .. x-hi/4]`)!
+  (defn max-abs-p-in-x-range [ca ring-pool x-lo x-hi]
+    (let [blas   (WaveSparseGrid.blas ca)
+          dm     @(PyramidBlas64.dim blas)
+          bd     @(PyramidBlas64.bdim blas)
+          lo     (Int.clamp 0 dm x-lo)
+          hi     (Int.clamp lo dm x-hi)
+          min-bx (Int.clamp 0 (- bd 1) (/ lo 4))
+          max-bx (Int.clamp 0 (- bd 1) (/ (if (> hi lo) (- hi 1) lo) 4))
+          z      (u32-z)
+          mx     0.0]
+      (if (<= hi lo)
+        0.0
+        (do
+          (for [bz 0 bd]
+            (for [by 0 bd]
+              (for [bx min-bx (+ max-bx 1)]
+                (let [bi (PyramidBlas64.brick-index blas bx by bz)
+                      sl @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+                  (when (and (not (Uint32.= sl z)) (not (cblas-fold? sl)))
+                    (let [pid (cblas-payload-int sl)
+                          hb  (* pid 8)
+                          hdr (PyramidBlas64.headers blas)
+                          slo @(Array.unsafe-nth hdr (+ hb 2))
+                          shi @(Array.unsafe-nth hdr (+ hb 3))]
+                      (for [lz 0 4]
+                        (for [ly 0 4]
+                          (for [lx 0 4]
+                            (let [vx (+ (* bx 4) lx)]
+                              (when (and (>= vx lo) (< vx hi))
+                                (let [bit (PyramidBlas64.local-bit lx ly lz)]
+                                  (when (not (cblas-bit? slo shi bit))
+                                    (let [ap (Double.abs (cwpde-unpack-p16-c (RingPool.read-word ring-pool pid bit)))]
+                                      (when (> ap mx) (set! mx ap))))))))))))))))
+          mx))))
+)

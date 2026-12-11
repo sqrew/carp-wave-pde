@@ -1,15 +1,21 @@
 # carp-wave-pde
 
-Standalone 3D Wave, Acoustics, Klein-Gordon, Nonlinear Duffing, and Coupled Excitable-Media ($\Phi, \Psi$) PDE library for Carp, loading [`carp-blas`](../carp-blas) for sparse-brick layout and cooperative `(B+2)³` shared-memory halo aprons:
+Standalone 3D Wave, Acoustics, Klein-Gordon, Nonlinear Duffing, Coupled Excitable-Media ($\Phi, \Psi$), **`AwakeBrick64` + `1-u32` (`pack2x16float`) Sparse Wavefront CA**, and **3D Geometric Multigrid V-Cycle** PDE library for Carp, built on [`carp-blas`](../carp-blas):
 
 - **`WavePde` (`wave_pde.carp` + `wave_pde_bits.h`)**:
-  - **19-Point $O(k^4)$-Isotropic 3D Laplacian** (`(2 * face_sum + edge_sum - 24 * center) / 6`) in open media, seamlessly transitioning to a **self-adjoint 19-point cut-cell flux-form Laplacian** with symmetric diagonal edge conductances $\min(\beta_a, \beta_b)$ around curved SDF obstacles and cavity walls (`0.0` leakage!).
-  - **Symplectic Euler & Velocity-Verlet Time Integrators** (`WAVE_INTEGRATOR_SYMPLECTIC_EULER`, `WAVE_INTEGRATOR_VELOCITY_VERLET`) preserving the exact discrete 19-point Hamiltonian wave energy (`WavePde.hamiltonian-energy-phi`) without secular drift.
-  - **Klein-Gordon, Cubic Duffing & Coupled $\Phi \to \Psi$ Excitable Media** (`WavePdeParams.undamped-acoustics`, `klein-gordon-duffing`, `excitable-coupled`): fast-carrier wave envelope $E_{\text{env}} = \Phi^2 + 0.35\,\dot{\Phi}^2$ and high-curvature spark drive exciting slow propagating bistable $\Psi$ waves.
+  - **19-Point $O(k^4)$-Isotropic & Cut-Cell Flux-Form 3D Laplacian** around curved SDF obstacles and cavity walls (`0.0` leakage!).
+  - **Symplectic Euler & Velocity-Verlet Time Integrators** preserving discrete 19-point Hamiltonian wave energy (`WavePde.hamiltonian-energy-phi`).
+  - **Klein-Gordon, Cubic Duffing & Coupled $\Phi \to \Psi$ Excitable Media** (`WavePdeParams`).
+- **`WaveSparseCA` (`wave_sparse_ca.carp` + `wave_pde_bits.h`)**:
+  - **`1-u32` (`4 bytes/voxel`) IEEE `FP16` `(p, v)` Codec** (`pack2x16float`) inside `PyramidBlas64` (`0 bytes/voxel` in quiescent space, `FOLD_BIT` inline solid obstacle bricks using `0` `RingPool` slots).
+  - **Two-Pass In-Place Symplectic Leapfrog** (`kick-v` $\to$ `drift-p`, zero ping-pong buffer!) with automatic 18-neighbor **`AwakeBrick64` frontier halo dilation** ahead of expanding shockwaves and hysteresis sleep/GC recycling quiescent bricks back to `RingPool`.
+- **`WaveMultigrid` (`wave_multigrid.carp` + `wave_pde_bits.h`)**:
+  - **Preallocated Zero-Malloc 3D Geometric Multigrid V-Cycle** (`dim -> dim/2 -> ... -> 4`) solving $(-\nabla^2 + \sigma) u = \text{rhs}$ across periodic, Neumann (auto zero-mean gauge), and Dirichlet domains with internal solid Neumann obstacles (`> 10⁵×` residual drop in `8` V-cycles).
+  - **MAC Face-Staggered Helmholtz-Hodge Velocity Projection** (`WaveMultigrid.project-mac-velocity!`) projecting 3D flows to $\nabla\cdot\mathbf{u} \approx 0$ around solid obstacles.
 - **`WavePdeWGSL` (`wave_pde_wgsl.carp`)**:
-  - `WavePdeWGSL.laplacian19-apron-helpers-wgsl` — Composable `(B+2)³` LDS apron 19-point isotropic & cut-cell flux-form Laplacian helpers.
-  - `WavePdeWGSL.wave-step-wgsl` — Dawn/Tint-strict indirect sparse-brick (`B=4 -> 6³` apron, `B=8 -> 10³` apron) coupled $(\Phi, \dot{\Phi}, \Psi, \dot{\Psi})$ compute shader (`0` early returns above `workgroupBarrier()`).
-  - `WavePdeWGSL.pack-wave-envelope-atlas-wgsl` — Indirect `2×`-downsampled guttered (`B=8 -> 6³`, `B=4 -> 4³`) wave-envelope `rgba16float` 3D brick atlas packer compute shader.
+  - `laplacian19-apron-helpers-wgsl`, `wave-step-wgsl`, & `pack-wave-envelope-atlas-wgsl`
+  - `sparse-wave-ca-wgsl` — `AwakeBrick64` + `1-u32` `pack2x16float` in-place GPU wave CA compute shader
+  - `multigrid-vcycle-wgsl` — GPU Red-Black Gauss-Seidel + restriction + `3:1` trilinear prolongation V-Cycle shader
 
 ## Usage
 
