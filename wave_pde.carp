@@ -4,7 +4,7 @@
 ;; (`Phi -> Psi`) Cut-Cell 19-Point O(k^4) Isotropic PDE Solver (CPU Reference)
 ;; =============================================================================
 
-(load "../carp-blas/carp-blas.carp")
+(load-once "../carp-blas/carp-blas.carp")
 (relative-include "wave_pde_bits.h")
 
 (deftemplate cwpde-bake-cutcells (Fn [Int Double Int (Ptr Double) (Ptr Double) (Ptr Double)] ())
